@@ -136,3 +136,36 @@ describe("provision-base.sh ERR trap", () => {
     expect(proc.exitCode).toBe(0);
   });
 });
+
+describe("provision-base.sh BAKE_FAST=1", () => {
+  test("skips t3 serve and wipes userdata while keeping provider caches when T3 version already matches", () => {
+    const home = fakeHome();
+    const userdataDir = join(home, ".t3", "userdata");
+    const cachesDir = join(home, ".t3", "caches");
+    mkdirSync(userdataDir, { recursive: true });
+    mkdirSync(cachesDir, { recursive: true });
+    writeFileSync(join(userdataDir, "statev2.sqlite"), "stale-db");
+    writeFileSync(join(userdataDir, "settings.json"), "{}");
+    writeFileSync(join(cachesDir, "acp-auth-devin.json"), "secret");
+    writeFileSync(join(cachesDir, "antigravity.json"), JSON.stringify({ installed: true }));
+
+    // Run the full script in supervisor mode: if BAKE_FAST were bypassed, `t3 service install` or `wait_for_t3` would fail
+    const proc = Bun.spawnSync(["bash", join(import.meta.dir, "..", "scripts", "provision-base.sh")], {
+      env: {
+        ...process.env,
+        HOME: home,
+        T3_SENTINEL_SUPERVISOR: "1",
+        BAKE_CLEAN: "1",
+        BAKE_FAST: "1",
+        T3_VERSION: "0.1.14",
+        T3_CHANNEL: "stable",
+      },
+    });
+    expect(proc.exitCode).toBe(0);
+    const lastLine = proc.stdout.toString().trim().split("\n").at(-1) ?? "";
+    expect(JSON.parse(lastLine)).toEqual({ t3Version: "t3 v0.1.14", cleaned: true, fast: true });
+    expect(Bun.file(join(userdataDir, "statev2.sqlite")).size).toBe(0);
+    expect(Bun.file(join(cachesDir, "acp-auth-devin.json")).size).toBe(0);
+    expect(readFileSync(join(cachesDir, "antigravity.json"), "utf8")).toContain('"installed":true');
+  });
+});

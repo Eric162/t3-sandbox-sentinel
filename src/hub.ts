@@ -136,7 +136,7 @@ import {
   type HubWakeEvent,
   type HubWakeListener,
 } from "./hub-wake.ts";
-import type { LifecycleManager, WatchdogEventPayload } from "./lifecycle.ts";
+import { BakeCancelledError, type LifecycleManager, type WatchdogEventPayload } from "./lifecycle.ts";
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
 import {
   buildAutoProjectConfig,
@@ -1217,6 +1217,17 @@ export class HubServer {
   private readonly selfUpdateRuns = new Map<string, SelfUpdateRun>();
   /** Tail of the self-update queue: rounds for different versions run one after another. */
   private selfUpdateQueue: Promise<unknown> = Promise.resolve();
+  /** Bounded concurrency for background project snapshot rebakes after a self-update. */
+  selfUpdateBakeConcurrency = 3;
+  /** Active background project rebake wave for the latest self-update (aborted by a newer version or stop). */
+  private selfUpdateBg: {
+    version: string;
+    controller: AbortController;
+    inFlight: Set<string>;
+    done: Promise<void>;
+  } | null = null;
+  /** `config.t3.version` at startup, before any self-update overrides it in memory. */
+  private readonly initialConfigT3Version: string;
   /** Settings updates and overlay replays run one at a time, in arrival order. */
   private settingsQueue: Promise<unknown> = Promise.resolve();
   /** Overlay replay of each VM's latest connection, awaited before a spawned or woken VM is used. */
@@ -1238,6 +1249,15 @@ export class HubServer {
     private readonly rateLimiter?: AuthRateLimiter,
   ) {
     this.boat = asSandboxProvider(provider);
+    this.initialConfigT3Version = config.t3.version;
+    const persistedUpdate = this.state.getHub()?.selfUpdate;
+    if (
+      persistedUpdate &&
+      (this.config.t3.version === "latest" || persistedUpdate.fromConfigVersion === this.config.t3.version)
+    ) {
+      this.config.t3.version = persistedUpdate.version;
+      this.config.t3.channel = persistedUpdate.channel;
+    }
     this.parkedTtlMs = (config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS) * HOUR_MS;
     this.maxParkedSandboxes = config.hub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES;
     const previewCfg = config.hub?.preview;
@@ -1453,6 +1473,7 @@ export class HubServer {
   }
 
   stop(): void {
+    this.cancelSelfUpdateProjectBakes();
     if (this.parkedSweepTimer) clearInterval(this.parkedSweepTimer);
     this.parkedSweepTimer = null;
     this.shellStore.flush();
@@ -7208,45 +7229,180 @@ export class HubServer {
     return run;
   }
 
+  /** Resolves once any in-flight background project rebakes from a self-update have settled. */
+  waitForSelfUpdateProjectBakes(): Promise<void> {
+    return this.selfUpdateBg?.done ?? Promise.resolve();
+  }
+
   private async runSelfUpdate(
     targetVersion: string,
     channel: "stable" | "nightly",
     setStage: (stage: SelfUpdateStage) => void,
   ): Promise<SelfUpdateResult> {
     const result = { targetVersion, method: "boot-service" as const };
-    if (this.isSelfUpdateBaked(targetVersion)) {
-      console.log(`[hub] T3 UI requested server update -> ${targetVersion}; every golden snapshot already has it`);
+    const projectTargets = this.selfUpdateProjectTargets();
+    const baseReady = this.isTargetBakedForSelfUpdate("base", targetVersion);
+
+    if (baseReady) {
       this.applyServerVersion(targetVersion, channel);
+      const staleProjects = projectTargets.filter((name) => !this.isTargetBakedForSelfUpdate(name, targetVersion));
+      if (staleProjects.length === 0) {
+        console.log(`[hub] T3 UI requested server update -> ${targetVersion}; every golden snapshot already has it`);
+        return result;
+      }
+      const prevMarker = this.state.getHub()?.selfUpdate;
+      const bakes: Record<string, string> = prevMarker?.version === targetVersion ? { ...prevMarker.bakes } : {};
+      const baseBakedAt = this.state.getBake("base")?.bakedAt;
+      if (baseBakedAt) bakes.base = baseBakedAt;
+      for (const name of projectTargets) {
+        if (this.isTargetBakedForSelfUpdate(name, targetVersion)) {
+          const bakedAt = this.state.getBake(name)?.bakedAt;
+          if (bakedAt) bakes[name] = bakedAt;
+        }
+      }
+      this.state.updateHub((h) => {
+        h.selfUpdate = {
+          version: targetVersion,
+          channel,
+          completedAt: prevMarker?.version === targetVersion ? prevMarker.completedAt : new Date().toISOString(),
+          fromConfigVersion: this.initialConfigT3Version,
+          bakes,
+        };
+      });
+      const toSchedule =
+        this.selfUpdateBg?.version === targetVersion
+          ? staleProjects.filter((name) => !this.selfUpdateBg!.inFlight.has(name))
+          : staleProjects;
+      if (toSchedule.length > 0) {
+        console.log(
+          `[hub] T3 UI requested server update -> ${targetVersion}; base already ready, rebaking ${toSchedule.length} project snapshot(s) in background`,
+        );
+        this.startSelfUpdateProjectBakes(targetVersion, channel, toSchedule);
+      } else {
+        console.log(`[hub] T3 UI requested server update -> ${targetVersion}; base ready, project rebakes already in progress`);
+      }
       return result;
     }
 
-    console.log(`[hub] T3 UI requested server update -> ${targetVersion} (${channel}); rebaking golden snapshots`);
+    // Abort any older version's background project rebakes before spinning up the new base VM
+    this.cancelSelfUpdateProjectBakes();
+
+    console.log(`[hub] T3 UI requested server update -> ${targetVersion} (${channel}); baking base snapshot`);
     setStage("downloading");
     await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel });
     const bakes: Record<string, string> = {};
-    const recordBake = (target: string) => {
-      const bakedAt = this.state.getBake(target)?.bakedAt;
-      if (bakedAt) bakes[target] = bakedAt;
-    };
-    recordBake("base");
+    const baseBakedAt = this.state.getBake("base")?.bakedAt;
+    if (baseBakedAt) bakes.base = baseBakedAt;
 
-    // Update in-memory config so the project bakes and future boots use the new version
-    this.config.t3.version = targetVersion;
-    this.config.t3.channel = channel;
-
-    setStage("installing");
-    for (const name of this.selfUpdateProjectTargets()) {
-      await this.lifecycle.bake(name, { t3Version: targetVersion, t3Channel: channel });
-      recordBake(name);
-    }
-
+    // Apply version and finish the RPC as soon as base is ready: fresh VMs booted from a not-yet-rebaked
+    // project snapshot auto-install this exact T3 binary on boot, while project snapshots rebake in parallel.
     this.applyServerVersion(targetVersion, channel);
-    // Only a whole round marks the version as baked, so a partial failure is retried next time
+    setStage("installing");
     this.state.updateHub((h) => {
-      h.selfUpdate = { version: targetVersion, channel, completedAt: new Date().toISOString(), bakes };
+      h.selfUpdate = {
+        version: targetVersion,
+        channel,
+        completedAt: new Date().toISOString(),
+        fromConfigVersion: this.initialConfigT3Version,
+        bakes,
+      };
     });
-    console.log(`[hub] golden snapshots updated to T3 ${targetVersion}`);
+
+    if (projectTargets.length > 0) {
+      console.log(
+        `[hub] base snapshot updated to T3 ${targetVersion}; rebaking ${projectTargets.length} project snapshot(s) in background (concurrency=${this.selfUpdateBakeConcurrency})`,
+      );
+      this.startSelfUpdateProjectBakes(targetVersion, channel, projectTargets);
+    } else {
+      console.log(`[hub] golden snapshot updated to T3 ${targetVersion}`);
+    }
     return result;
+  }
+
+  /** Cancels any in-flight background project rebakes (e.g. a newer self-update arrived or Hub is stopping). */
+  private cancelSelfUpdateProjectBakes(): void {
+    if (!this.selfUpdateBg) return;
+    this.selfUpdateBg.controller.abort();
+    this.selfUpdateBg = null;
+  }
+
+  /** Rebakes project snapshots in the background with bounded parallelism using the fast project bake path. */
+  private startSelfUpdateProjectBakes(
+    version: string,
+    channel: "stable" | "nightly",
+    targets: string[],
+  ): void {
+    if (targets.length === 0) return;
+    if (this.selfUpdateBg && this.selfUpdateBg.version !== version) {
+      this.cancelSelfUpdateProjectBakes();
+    }
+    const bg =
+      this.selfUpdateBg ??
+      (this.selfUpdateBg = {
+        version,
+        controller: new AbortController(),
+        inFlight: new Set<string>(),
+        done: Promise.resolve(),
+      });
+
+    const queue = targets.filter((name) => !bg.inFlight.has(name));
+    if (queue.length === 0) return;
+    for (const name of queue) bg.inFlight.add(name);
+
+    const total = queue.length;
+    let completed = 0;
+    let failed = 0;
+    const concurrency = Math.max(1, Math.min(Math.floor(this.selfUpdateBakeConcurrency) || 1, queue.length));
+
+    const worker = async () => {
+      while (queue.length > 0 && !bg.controller.signal.aborted) {
+        const name = queue.shift()!;
+        try {
+          await this.lifecycle.bake(name, {
+            t3Version: version,
+            t3Channel: channel,
+            fastProjectBake: true,
+            signal: bg.controller.signal,
+          });
+          if (!bg.controller.signal.aborted) {
+            completed += 1;
+            const bakedAt = this.state.getBake(name)?.bakedAt;
+            if (bakedAt) {
+              this.state.updateHub((h) => {
+                if (h.selfUpdate?.version === version) {
+                  h.selfUpdate.bakes[name] = bakedAt;
+                }
+              });
+            }
+            console.log(`[hub] background project rebake (${completed}/${total}): "${name}" updated to T3 ${version}`);
+          }
+        } catch (err) {
+          if (err instanceof BakeCancelledError || bg.controller.signal.aborted) {
+            console.log(`[hub] background project rebake cancelled for "${name}"`);
+          } else {
+            failed += 1;
+            const reason = err instanceof Error ? err.message : String(err);
+            console.warn(`[hub] background project rebake failed for "${name}" (${version}): ${reason}`);
+          }
+        } finally {
+          bg.inFlight.delete(name);
+        }
+      }
+      // Drop any targets that never started because the wave was aborted
+      for (const remaining of queue.splice(0)) bg.inFlight.delete(remaining);
+    };
+
+    const wave = Promise.all(Array.from({ length: concurrency }, () => worker())).then(() => {
+      if (!bg.controller.signal.aborted) {
+        console.log(
+          `[hub] background project rebake wave for T3 ${version} finished (${completed}/${total} succeeded${failed > 0 ? `, ${failed} failed` : ""})`,
+        );
+      }
+      if (this.selfUpdateBg === bg && bg.inFlight.size === 0) {
+        this.selfUpdateBg = null;
+      }
+    });
+    bg.done = bg.done.then(() => wave);
   }
 
   /** Projects whose own snapshot a self-update rebakes (the rest boot from base-t3). */
@@ -7256,14 +7412,22 @@ export class HubServer {
       .map(([name]) => name);
   }
 
-  /** True when the last whole round baked this version and no target was rebaked or added since. */
-  private isSelfUpdateBaked(targetVersion: string): boolean {
+  /**
+   * True when `target`'s current snapshot already carries `targetVersion`, either via our persisted
+   * self-update marker or via its recorded `t3Version` (so restarts mid-update don't re-bake finished snapshots).
+   */
+  private isTargetBakedForSelfUpdate(target: string, targetVersion: string): boolean {
+    const bake = this.state.getBake(target);
+    if (!bake) return false;
     const marker = this.state.getHub()?.selfUpdate;
-    if (!marker || marker.version !== targetVersion) return false;
-    return ["base", ...this.selfUpdateProjectTargets()].every((target) => {
-      const bakedAt = marker.bakes[target];
-      return bakedAt !== undefined && this.state.getBake(target)?.bakedAt === bakedAt;
-    });
+    if (marker && marker.version === targetVersion && marker.bakes[target] === bake.bakedAt) {
+      return true;
+    }
+    const matchesVersion = bake.t3Version === targetVersion || bake.t3Version === `t3 v${targetVersion}`;
+    if (!matchesVersion) return false;
+    if (target === "base") return true;
+    const baseBake = this.state.getBake("base");
+    return !baseBake || bake.bakedAt >= baseBake.bakedAt;
   }
 
   /** Makes the descriptor (and so the `subscribeServerLifecycle` replay) report this version. */

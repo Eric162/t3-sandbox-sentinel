@@ -610,6 +610,73 @@ preinstall_browser() {
 }
 
 if [ "$BAKE_CLEAN" = "1" ]; then
+  wipe_userdata() {
+    rm -rf \
+      "$userdata_dir/statev2.sqlite" "$userdata_dir/statev2.sqlite-wal" "$userdata_dir/statev2.sqlite-shm" \
+      "$userdata_dir/server-owner.sqlite" "$userdata_dir/server-owner.sqlite-journal" \
+      "$userdata_dir/environment-id" "$userdata_dir/settings.json" "$userdata_dir/keybindings.json" \
+      "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
+      "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
+      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
+      "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" \
+      "$sentinel_dir/provider-sessions" \
+      "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
+      "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
+      "$HOME/.local/share/devin/credentials.toml" \
+      "$HOME"/.t3/caches/acp-auth-*.json
+  }
+  wipe_and_verify_clean() {
+    t3_services_stop
+    # The sandbox home is FUSE (ascii-lazyfs), which can briefly return EBUSY on files t3 just closed; retry
+    for attempt in $(seq 1 30); do
+      if wipe_userdata 2>/dev/null; then
+        [ "$attempt" = 1 ] || echo "[bake] userdata wipe succeeded on attempt $attempt" >&2
+        break
+      fi
+      if [ "$attempt" = 30 ]; then
+        sudo -n bash -c 'for p in /proc/[0-9]*; do ls -l "$p/fd" 2>/dev/null | grep -q "/.t3/userdata/statev2" && echo "[bake] holding statev2: $p $(tr "\0" " " < "$p/cmdline")"; done' >&2 || true
+        wipe_userdata
+      fi
+      sleep 2
+    done
+    # Keep logs/ so t3code.service can open its stdout log when VMs boot from this snapshot
+    mkdir -p "$userdata_dir/logs"
+    # Provider sign-ins must never be frozen into a snapshot
+    # (Scoped per directory: e.g. Antigravity's own cache/acp-auth-state.json is not T3's ACP sign-in marker)
+    leaked="$({
+      find "$userdata_dir/providers/antigravity" "$sentinel_dir" \( -name antigravity-oauth-token -o -name acp_token.json -o -name credentials.toml \) -print
+      find "$HOME/.local/share/devin" -maxdepth 1 -name credentials.toml -print
+      find "$HOME/.t3/caches" -maxdepth 1 -name 'acp-auth-*.json' -print
+    } 2>/dev/null || true)"
+    if [ -n "$leaked" ]; then
+      echo "[bake] provider credential files survived the wipe; refusing to snapshot:" >&2
+      echo "$leaked" >&2
+      exit 1
+    fi
+  }
+
+  # Fast project bake: when built from a base snapshot that already carries the exact target T3 version
+  # and verified provider caches (and the Hub already cached the project template), skip starting
+  # `t3 serve` and re-probing providers. Falls through to full verification if the installed T3 differs.
+  if [ "${BAKE_FAST:-0}" = "1" ] && [ "$restart_t3" = "0" ] && [ "$T3_VERSION" != "latest" ] && [ "$installed_ver" = "t3 v$T3_VERSION" ]; then
+    default_branch=""
+    if [ -n "${BAKE_PROJECT_WORKDIR:-}" ] && git -C "$BAKE_PROJECT_WORKDIR" rev-parse --git-dir >/dev/null 2>&1; then
+      default_branch="$(git -C "$BAKE_PROJECT_WORKDIR" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
+      [ -n "$default_branch" ] || default_branch="$(git -C "$BAKE_PROJECT_WORKDIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+      [ "$default_branch" != "HEAD" ] || default_branch=""
+    fi
+    wipe_and_verify_clean
+    VER="$installed_ver" BRANCH="$default_branch" node -e '
+      console.log(JSON.stringify({
+        t3Version: process.env.VER,
+        ...(process.env.BRANCH ? { defaultBranch: process.env.BRANCH } : {}),
+        cleaned: true,
+        fast: true,
+      }));
+    '
+    exit 0
+  fi
+
   # If a t3-settings.json template was uploaded for base bake, install it temporarily so provider setup sees enabled providers
   if [ -f "$sentinel_dir/t3-settings.json" ]; then
     cp "$sentinel_dir/t3-settings.json" "$userdata_dir/settings.json"
@@ -719,48 +786,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
 
   # Stop services and wipe per-VM userdata (DB, environment-id, tokens, logs, worktrees, settings)
   # while preserving cached provider/ACP tool binaries (`providers/`, `cache/`, `tools/`, `acp-registry/`)
-  t3_services_stop
-  wipe_userdata() {
-    rm -rf \
-      "$userdata_dir/statev2.sqlite" "$userdata_dir/statev2.sqlite-wal" "$userdata_dir/statev2.sqlite-shm" \
-      "$userdata_dir/server-owner.sqlite" "$userdata_dir/server-owner.sqlite-journal" \
-      "$userdata_dir/environment-id" "$userdata_dir/settings.json" "$userdata_dir/keybindings.json" \
-      "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
-      "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
-      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
-      "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" \
-      "$sentinel_dir/provider-sessions" \
-      "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
-      "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
-      "$HOME/.local/share/devin/credentials.toml" \
-      "$HOME"/.t3/caches/acp-auth-*.json
-  }
-  # The sandbox home is FUSE (ascii-lazyfs), which can briefly return EBUSY on files t3 just closed; retry
-  for attempt in $(seq 1 30); do
-    if wipe_userdata 2>/dev/null; then
-      [ "$attempt" = 1 ] || echo "[bake] userdata wipe succeeded on attempt $attempt" >&2
-      break
-    fi
-    if [ "$attempt" = 30 ]; then
-      sudo -n bash -c 'for p in /proc/[0-9]*; do ls -l "$p/fd" 2>/dev/null | grep -q "/.t3/userdata/statev2" && echo "[bake] holding statev2: $p $(tr "\0" " " < "$p/cmdline")"; done' >&2 || true
-      wipe_userdata
-    fi
-    sleep 2
-  done
-  # Keep logs/ so t3code.service can open its stdout log when VMs boot from this snapshot
-  mkdir -p "$userdata_dir/logs"
-  # Provider sign-ins must never be frozen into a snapshot
-  # (Scoped per directory: e.g. Antigravity's own cache/acp-auth-state.json is not T3's ACP sign-in marker)
-  leaked="$({
-    find "$userdata_dir/providers/antigravity" "$sentinel_dir" \( -name antigravity-oauth-token -o -name acp_token.json -o -name credentials.toml \) -print
-    find "$HOME/.local/share/devin" -maxdepth 1 -name credentials.toml -print
-    find "$HOME/.t3/caches" -maxdepth 1 -name 'acp-auth-*.json' -print
-  } 2>/dev/null || true)"
-  if [ -n "$leaked" ]; then
-    echo "[bake] provider credential files survived the wipe; refusing to snapshot:" >&2
-    echo "$leaked" >&2
-    exit 1
-  fi
+  wipe_and_verify_clean
 
   DESC="$descriptor" SESS="$auth_session" VER="$ver" CAPTURE="$project_capture" BRANCH="$default_branch" node -e '
     let capture = {};
