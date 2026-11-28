@@ -18,7 +18,7 @@ import {
   type KlavClient,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
-import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts } from "./lifecycle.ts";
+import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
 import { formatRpcFailure } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
@@ -629,12 +629,39 @@ describe("LifecycleManager hardening", () => {
 
     const boatLike = await run({ snapshots: true });
     expect(boatLike.provision).toContain("T3_VERSION='latest'");
+    expect(boatLike.provision).toContain("T3_SKIP_LATEST_UPDATE=1");
     expect(boatLike.githubCalls).toHaveLength(0);
 
     // Lookup failure: the VM falls back to the installer's own channel lookup
     const fallback = await run({ snapshots: false, githubStatus: 403 });
     expect(fallback.provision).toContain("T3_VERSION='latest'");
+    expect(fallback.provision).not.toContain("T3_SKIP_LATEST_UPDATE=1");
     expect(fallback.provision).toContain("T3_CHANNEL='nightly'");
+  });
+
+  test("boot fast-paths: skips redundant auto git-fetch bootCmd after repo sync and limits scheduled bake retries to once per day", async () => {
+    const workdir = "/home/user/demo-repo";
+    const autoBootCmd = `if [ -d '${workdir}'/.git ]; then cd '${workdir}' && git fetch origin --prune || true; fi`;
+    expect(isRedundantAutoGitFetchBootCmd(autoBootCmd, workdir)).toBe(true);
+    expect(isRedundantAutoGitFetchBootCmd("git fetch origin", workdir)).toBe(false);
+    expect(isRedundantAutoGitFetchBootCmd(`${autoBootCmd}\nnpm run build`, workdir)).toBe(false);
+
+    // scheduledBakeTick attempts a failing project at most once per UTC day instead of every 15 min
+    const config = makeTestConfig();
+    const hourUtc = new Date().getUTCHours();
+    config.projects["my-app"] = { ...config.projects["my-app"], bakeHourUtc: hourUtc };
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const lifecycle = new LifecycleManager(config, state, boat);
+    let attempts = 0;
+    lifecycle.bake = async () => {
+      attempts += 1;
+      throw new Error("lockfile out of sync");
+    };
+    const tick = (lifecycle as unknown as { scheduledBakeTick: () => Promise<void> }).scheduledBakeTick.bind(lifecycle);
+    await tick();
+    await tick();
+    expect(attempts).toBe(1);
   });
 
   test("reaper never kills an in-flight bake VM; env-* always bakes from base-t3", async () => {

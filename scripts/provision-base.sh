@@ -206,6 +206,7 @@ t3_services_stop() {
 }
 
 restart_t3=0
+t3_binary_changed=0
 installed_ver="$("$t3" --version 2>/dev/null || true)"
 
 # Runs the T3 installer with the given env assignments; on failure shows the end of its log
@@ -218,7 +219,9 @@ install_t3() {
 }
 
 # Sentinel passes an exact T3_VERSION on providers without snapshots, so the installer downloads
-# that release directly instead of listing releases through the rate-limited GitHub API
+# that release directly instead of listing releases through the rate-limited GitHub API.
+# On snapshot providers with `t3.version: latest` and `autoUpdateOnWake: false`, Sentinel sets
+# `T3_SKIP_LATEST_UPDATE=1` on VM boots so every chat does not hit the GitHub API to re-check `t3 update`.
 if [ ! -x "$t3" ]; then
   if [ "$T3_VERSION" = "latest" ]; then
     install_t3 T3CODE_CHANNEL="$T3_CHANNEL"
@@ -226,24 +229,31 @@ if [ ! -x "$t3" ]; then
     install_t3 T3CODE_VERSION="$T3_VERSION"
   fi
   restart_t3=1
+  t3_binary_changed=1
 elif [ "$T3_VERSION" = "latest" ]; then
-  if ! "$t3" update --channel "$T3_CHANNEL" --yes >"$sentinel_dir/update.log" 2>&1; then
-    # A wake or boot keeps a working T3 rather than failing on a transient release-listing error;
-    # a bake fails, so it never freezes an outdated T3 into the golden snapshot
-    if [ "$BAKE_CLEAN" != "1" ] && "$t3" --version >/dev/null 2>&1; then
-      echo "[provision] warning: t3 update failed; keeping ${installed_ver:-the installed t3}. End of $sentinel_dir/update.log:" >&2
-      tail -n 20 "$sentinel_dir/update.log" >&2 || true
-    else
-      echo "[provision] t3 update failed; end of $sentinel_dir/update.log:" >&2
-      tail -n 20 "$sentinel_dir/update.log" >&2 || true
-      exit 1
+  if [ "$BAKE_CLEAN" = "1" ] || [ "${T3_SKIP_LATEST_UPDATE:-0}" != "1" ]; then
+    if ! "$t3" update --channel "$T3_CHANNEL" --yes >"$sentinel_dir/update.log" 2>&1; then
+      # A wake or boot keeps a working T3 rather than failing on a transient release-listing error;
+      # a bake fails, so it never freezes an outdated T3 into the golden snapshot
+      if [ "$BAKE_CLEAN" != "1" ] && "$t3" --version >/dev/null 2>&1; then
+        echo "[provision] warning: t3 update failed; keeping ${installed_ver:-the installed t3}. End of $sentinel_dir/update.log:" >&2
+        tail -n 20 "$sentinel_dir/update.log" >&2 || true
+      else
+        echo "[provision] t3 update failed; end of $sentinel_dir/update.log:" >&2
+        tail -n 20 "$sentinel_dir/update.log" >&2 || true
+        exit 1
+      fi
+    fi
+    new_ver="$("$t3" --version 2>/dev/null || true)"
+    if [ "$installed_ver" != "$new_ver" ]; then
+      restart_t3=1
+      t3_binary_changed=1
     fi
   fi
-  new_ver="$("$t3" --version 2>/dev/null || true)"
-  [ "$installed_ver" = "$new_ver" ] || restart_t3=1
 elif [ "$installed_ver" != "t3 v$T3_VERSION" ]; then
   install_t3 T3CODE_VERSION="$T3_VERSION"
   restart_t3=1
+  t3_binary_changed=1
 fi
 
 wait_for_t3() {
@@ -791,9 +801,14 @@ if [ "$BAKE_CLEAN" = "1" ]; then
   DESC="$descriptor" SESS="$auth_session" VER="$ver" CAPTURE="$project_capture" BRANCH="$default_branch" node -e '
     let capture = {};
     try { capture = process.env.CAPTURE ? JSON.parse(process.env.CAPTURE) : {}; } catch { capture = {}; }
+    const desc = JSON.parse(process.env.DESC);
+    const rawVer = (process.env.VER || "").trim();
+    const t3Version = rawVer && rawVer !== "unknown"
+      ? rawVer
+      : (typeof desc.serverVersion === "string" && desc.serverVersion ? "t3 v" + desc.serverVersion : "unknown");
     console.log(JSON.stringify({
-      t3Version: process.env.VER,
-      descriptor: JSON.parse(process.env.DESC),
+      t3Version,
+      descriptor: desc,
       authSession: JSON.parse(process.env.SESS || "{}"),
       ...(capture.projectShell ? { projectShell: capture.projectShell } : {}),
       ...(capture.vcsRefs ? { vcsRefs: capture.vcsRefs } : {}),
@@ -865,7 +880,9 @@ if [ -d "$staged_sessions" ]; then
   rm -rf "$staged_sessions"
 fi
 
-t3_service_install
+if [ "$supervisor_mode" = "1" ] || [ "$t3_binary_changed" = "1" ] || [ ! -f "$units/t3code.service" ]; then
+  t3_service_install
+fi
 if [ -f "$HOME/.klav-forward/env.systemd" ]; then
   # Supervisor loops source this file themselves before each start
   if [ "$supervisor_mode" != "1" ]; then

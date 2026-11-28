@@ -5392,7 +5392,15 @@ export class HubServer {
     let effectiveProject: ProjectConfig = project;
     let fallbackCloning = false;
     if (supportsSnapshots) {
-      const snapshots = await this.boat.listSnapshots!();
+      let snapshots = await this.boat.listSnapshots!();
+      if (
+        !snapshots.includes(project.snapshot) &&
+        "invalidateSnapshotCache" in this.boat &&
+        typeof (this.boat as { invalidateSnapshotCache?: () => void }).invalidateSnapshotCache === "function"
+      ) {
+        (this.boat as { invalidateSnapshotCache: () => void }).invalidateSnapshotCache();
+        snapshots = await this.boat.listSnapshots!();
+      }
       if (!snapshots.includes(project.snapshot)) {
         if (snapshots.includes(this.config.boat.baseSnapshot) && project.bakeCmd) {
           snapshotToUse = this.config.boat.baseSnapshot;
@@ -5854,20 +5862,25 @@ export class HubServer {
       const klavProject = this.klavProxyProject(sb.project);
       let nextKlavAgent = sb.klavAgentName;
       if (klavProject && this.klav) {
-        // Left by a pause the Hub did not make (watchdog backstop, reaper) or by an older Hub
-        if (sb.klavAgentName) {
-          step = "klav-revoke-previous";
-          const previous = sb.klavAgentName;
-          await this.klav.revokeForSandbox(previous).catch((err) => {
-            console.warn(`[hub] Klav revoke of previous sandbox failed for ${sandboxId}: ${redactForLog(err)}`);
-          });
-          this.state.updateHubSandbox(sandboxId, (s) => {
-            if (s.klavAgentName === previous) s.klavAgentName = null;
-          });
-        }
-        // Before `klav sandbox start`, so a port that stays taken mints nothing
+        // Overlap revoking any stale local Klav proxy sandbox with releasing the remote VM forwarder
         step = "klav-forward-cleanup";
-        await releaseVmForwarder(this.boat, sandboxId, { termTimeoutSecs: this.forwarderTermTimeoutSecs });
+        const previous = sb.klavAgentName;
+        const revokeTask = previous
+          ? this.klav
+              .revokeForSandbox(previous)
+              .catch((err) => {
+                console.warn(`[hub] Klav revoke of previous sandbox failed for ${sandboxId}: ${redactForLog(err)}`);
+              })
+              .then(() => {
+                this.state.updateHubSandbox(sandboxId, (s) => {
+                  if (s.klavAgentName === previous) s.klavAgentName = null;
+                });
+              })
+          : Promise.resolve();
+        await Promise.all([
+          revokeTask,
+          releaseVmForwarder(this.boat, sandboxId, { termTimeoutSecs: this.forwarderTermTimeoutSecs }),
+        ]);
         step = "klav-provision";
         const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, klavProject);
         newKlavSandbox = prov.agentName;

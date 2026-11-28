@@ -71,6 +71,8 @@ export class LifecycleManager {
   /** How long a fresh chat VM may spend moving its checkout to the remote before booting anyway. */
   repoSyncTimeoutMs = 40_000;
   private bakeTimer: ReturnType<typeof setInterval> | null = null;
+  /** Tracks scheduled daily bake attempts by target -> YYYY-MM-DD so a failing bake doesn't retry every 15 min. */
+  private scheduledBakeAttempted = new Map<string, string>();
 
   private readonly boat: SandboxProvider;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
@@ -214,8 +216,12 @@ export class LifecycleManager {
       let snapshotToUse: string | undefined = supportsSnapshots ? project.snapshot : undefined;
       let effectiveProject: ProjectConfig = project;
       if (supportsSnapshots) {
-        // Fail fast if snapshot is missing (do NOT swallow listing errors!)
-        const snapshots = await this.boat.listSnapshots!();
+        // Fail fast if snapshot is missing (refresh cache once on miss; do NOT swallow listing errors!)
+        let snapshots = await this.boat.listSnapshots!();
+        if (!snapshots.includes(project.snapshot) && "invalidateSnapshotCache" in this.boat && typeof (this.boat as { invalidateSnapshotCache?: () => void }).invalidateSnapshotCache === "function") {
+          (this.boat as { invalidateSnapshotCache: () => void }).invalidateSnapshotCache();
+          snapshots = await this.boat.listSnapshots!();
+        }
         if (!snapshots.includes(project.snapshot)) {
           const bakeTarget = project.snapshot === this.config.boat.baseSnapshot ? "base" : projectName;
           throw new Error(
@@ -1004,18 +1010,28 @@ export class LifecycleManager {
 
     if (this.config.boat.baseBakeHourUtc !== undefined && this.config.boat.baseBakeHourUtc === hourUtc) {
       const last = this.state.getBake("base")?.bakedAt;
-      if (!last || !last.startsWith(todayKey)) {
+      if ((!last || !last.startsWith(todayKey)) && this.scheduledBakeAttempted.get("base") !== todayKey) {
+        this.scheduledBakeAttempted.set("base", todayKey);
         console.log("[bake-cron] running scheduled daily bake for base snapshot");
-        await this.bake("base");
+        try {
+          await this.bake("base");
+        } catch (err) {
+          console.error("[bake-cron] scheduled base bake failed (will not retry today):", err instanceof Error ? err.message : err);
+        }
       }
     }
 
     for (const [name, proj] of Object.entries(this.state.getAllProjects(this.config))) {
       if (proj.bakeHourUtc === undefined || proj.bakeHourUtc !== hourUtc) continue;
       const last = this.state.getBake(name)?.bakedAt;
-      if (last && last.startsWith(todayKey)) continue;
+      if ((last && last.startsWith(todayKey)) || this.scheduledBakeAttempted.get(name) === todayKey) continue;
+      this.scheduledBakeAttempted.set(name, todayKey);
       console.log(`[bake-cron] running scheduled daily bake for "${name}"`);
-      await this.bake(name);
+      try {
+        await this.bake(name);
+      } catch (err) {
+        console.error(`[bake-cron] scheduled bake failed for "${name}" (will not retry today):`, err instanceof Error ? err.message : err);
+      }
     }
   }
 
@@ -1166,17 +1182,22 @@ export class LifecycleManager {
       klavWaitMs = Date.now() - waitStartedAt;
     }
 
-    if (project?.bootCmd) {
+    if (project?.bootCmd && !(repoSync?.status === "synced" && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
       await this.boat.execOk(sandboxId, project.bootCmd, 180);
     }
 
+    const resolvedT3Version = await this.provisionT3Version();
+    const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
     const envVars = [
-      `T3_VERSION=${shellQuote(await this.provisionT3Version())}`,
+      `T3_VERSION=${shellQuote(resolvedT3Version)}`,
       `T3_CHANNEL=${shellQuote(this.config.t3.channel)}`,
       `SLOT_ENV_ID=${shellQuote(environmentId)}`,
       `SLOT_LABEL=${shellQuote(label)}`,
       `MINT_UPSTREAM_TOKEN=${mintToken ? "1" : "0"}`,
     ];
+    if (supportsSnapshots && resolvedT3Version === "latest" && !this.config.t3.autoUpdateOnWake) {
+      envVars.push(`T3_SKIP_LATEST_UPDATE=1`);
+    }
     const bootAcpAgents = opts.installProviderRuntimes ? (this.config.t3.prepareAcpAgents ?? []) : [];
     const bootProviders = opts.installProviderRuntimes ? (this.config.t3.installProviders ?? []) : [];
     if (bootAcpAgents.length > 0) envVars.push(`T3_PREPARE_ACP_AGENTS=${shellQuote(bootAcpAgents.join(","))}`);
@@ -1277,10 +1298,15 @@ export class LifecycleManager {
       chmodSync(localDir, 0o700);
       const localArchive = join(localDir, "bundle.tar");
       writeFileSync(localArchive, bundle.archive, { mode: 0o600 });
-      // The upload needs its 0700 staging dir; snapshots already have it, this keeps fresh images working
-      await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
+      // Snapshot VMs already have ~/.t3-sentinel (0700): upload directly to save a round-trip exec,
+      // and only fall back to mkdir + retry on a fresh image that lacks the directory.
       try {
-        await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        try {
+          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        } catch {
+          await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
+          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        }
       } catch (err) {
         // A partial archive must not stay behind (a failed wake keeps its VM)
         await this.boat.exec(sandboxId, `rm -f ${bundle.remoteArchive}`, 30).catch(() => {});
@@ -1487,6 +1513,15 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Matches the auto-generated `bootCmd` from `buildAutoProjectConfig` (a single `git fetch origin --prune`),
+ * which is completely redundant right after `syncRepoToRemote` has already fetched and reset `origin`.
+ */
+export function isRedundantAutoGitFetchBootCmd(bootCmd: string, workdir: string): boolean {
+  const qDir = shellQuote(workdir);
+  return bootCmd.trim() === `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
 }
 
 function lastJsonLine<T>(stdout: string): T {

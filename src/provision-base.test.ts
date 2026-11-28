@@ -89,6 +89,18 @@ describe("provision-base.sh t3 update", () => {
     expect(r.stdout.trim()).toBe("restart=1");
     expect(r.stderr).toBe("");
   });
+
+  test("T3_SKIP_LATEST_UPDATE=1 skips t3 update on snapshot VM boot, but never during a bake", () => {
+    const home = fakeHome({ updateOk: false });
+    const bootRes = run(home, step, { T3_VERSION: "latest", BAKE_CLEAN: "0", T3_SKIP_LATEST_UPDATE: "1" });
+    expect(bootRes.exitCode).toBe(0);
+    expect(bootRes.stdout.trim()).toBe("restart=0");
+    expect(bootRes.stderr).toBe("");
+
+    const bakeRes = run(home, step, { T3_VERSION: "latest", BAKE_CLEAN: "1", T3_SKIP_LATEST_UPDATE: "1" });
+    expect(bakeRes.exitCode).toBe(1);
+    expect(bakeRes.stderr).toContain("[provision] t3 update failed");
+  });
 });
 
 describe("provision-base.sh ERR trap", () => {

@@ -33,6 +33,9 @@ export class BoatProvider implements SandboxProvider, LegacyBoatClient {
   ]);
   readonly bin: string;
   readonly hostVisibility: "public" | "private";
+  /** TTL for caching `boat snapshots` (avoids re-downloading ~80KB snapshot lists on every chat spawn). */
+  snapshotCacheTtlMs = 60_000;
+  private snapshotCache: { names: string[]; at: number } | null = null;
 
   constructor(explicitBinOrOpts?: string | BoatProviderOptions) {
     if (typeof explicitBinOrOpts === "string") {
@@ -171,12 +174,27 @@ export class BoatProvider implements SandboxProvider, LegacyBoatClient {
 
   async saveSnapshot(id: string, name: string): Promise<void> {
     await this.run(["snapshot", id, name], 10 * 60_000);
+    this.invalidateSnapshotCache();
   }
 
-  async listSnapshots(): Promise<string[]> {
+  invalidateSnapshotCache(): void {
+    this.snapshotCache = null;
+  }
+
+  async listSnapshots(opts?: { fresh?: boolean }): Promise<string[]> {
+    if (
+      !opts?.fresh &&
+      this.snapshotCache &&
+      this.snapshotCacheTtlMs > 0 &&
+      Date.now() - this.snapshotCache.at < this.snapshotCacheTtlMs
+    ) {
+      return [...this.snapshotCache.names];
+    }
     const out = await this.run(["snapshots"], 20_000);
     const v = BoatProvider.lastJson<{ named?: Array<{ name: string }> }>(out);
-    return (v.named ?? []).map((n) => n.name);
+    const names = (v.named ?? []).map((n) => n.name);
+    this.snapshotCache = { names, at: Date.now() };
+    return [...names];
   }
 
   async namedSnapshots(): Promise<string[]> {
@@ -247,11 +265,12 @@ export class BoatProvider implements SandboxProvider, LegacyBoatClient {
       opts?.signal,
     );
     try {
-      const v = BoatProvider.lastJson<{ exitCode?: number | null; stdout?: string; stderr?: string }>(res.stdout);
+      const v = BoatProvider.lastJson<{ exitCode?: number | null; stdout?: string; stderr?: string; error?: string }>(res.stdout);
+      const stderr = v.stderr || (!v.stdout && v.exitCode !== 0 ? (v.error ?? res.stderr.trim()) : "");
       return {
         exitCode: v.exitCode ?? null,
         stdout: v.stdout ?? "",
-        stderr: v.stderr ?? "",
+        stderr,
       };
     } catch {
       throw new Error(`boat exec failed: ${(res.stderr.trim() || res.stdout.trim()).slice(0, 600)}`);

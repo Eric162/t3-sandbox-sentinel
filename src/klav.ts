@@ -109,8 +109,17 @@ export class KlavCliProvider implements KlavClient {
     if (this.cfg.mode === "proxy") {
       const args = ["sandbox", "stop", handle, "--proxy-port", String(this.cfg.proxyPort), "--json"];
       if (this.cfg.issuerAgent) args.push("--agent", this.cfg.issuerAgent);
-      await this.runKlav(args, { klavHome: this.cfg.issuerHome });
-      console.log(`[klav-proxy] stopped sandbox "${handle}"`);
+      try {
+        await this.runKlav(args, { klavHome: this.cfg.issuerHome });
+        console.log(`[klav-proxy] stopped sandbox "${handle}"`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/No live sandbox/i.test(msg)) {
+          console.log(`[klav-proxy] sandbox "${handle}" already stopped/expired`);
+          return;
+        }
+        throw err;
+      }
       return;
     }
 
