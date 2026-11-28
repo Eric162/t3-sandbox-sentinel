@@ -631,6 +631,12 @@ export class LifecycleManager {
     opts?: {
       t3Version?: string;
       t3Channel?: "stable" | "nightly";
+      /**
+       * Project bakes from a freshly verified `base` snapshot: pass `BAKE_FAST=1` when the exact
+       * target version is pinned and the Hub already has the project's template, skipping the
+       * redundant `t3 serve` boot and provider re-probe. Falls back to full verify if T3 differs.
+       */
+      fastProjectBake?: boolean;
       /** Called as each step starts; a throwing listener never fails the bake. */
       onProgress?: (step: BakeStep) => void;
       /**
@@ -714,25 +720,44 @@ export class LifecycleManager {
     try {
       throwIfBakeCancelled(signal);
       beginStep("upload");
-      await execOk("mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
-      await upload(PROVISION_SCRIPT, "~/.t3-sentinel/provision-base.sh");
-      await upload(WATCHDOG_SCRIPT, "~/.t3-sentinel/watchdog.mjs");
+      const hasForwardBin = isBase && Boolean(this.config.klav?.forwardBinaryPath && existsSync(this.config.klav.forwardBinaryPath));
+      const hasTailnetUp = isBase && Boolean(this.config.klav?.tailnetUpScriptPath && existsSync(this.config.klav.tailnetUpScriptPath));
+      const hasLinuxBin = isBase && Boolean(this.config.klav?.linuxBinaryPath && existsSync(this.config.klav.linuxBinaryPath));
+      const hasSkill = isBase && Boolean(this.config.klav?.skillPath && existsSync(this.config.klav.skillPath));
+      const hasSettingsFile = Boolean(this.config.t3.settingsFile && existsSync(this.config.t3.settingsFile));
 
-      if (isBase && this.config.klav?.forwardBinaryPath && existsSync(this.config.klav.forwardBinaryPath)) {
-        await upload(this.config.klav.forwardBinaryPath, "/tmp/klav-forward-bin");
-        await execOk("sudo install -m 755 -o root -g root /tmp/klav-forward-bin /usr/local/bin/klav-forward && rm -f /tmp/klav-forward-bin", 30);
+      await execOk(
+        hasSkill
+          ? "mkdir -p ~/.t3-sentinel ~/.claude/skills/klav && chmod 700 ~/.t3-sentinel"
+          : "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel",
+        30,
+      );
+
+      // Upload all bake files in parallel to avoid N sequential scp round-trips.
+      // Uploading t3-settings.json here also ensures it is present if a fast project bake falls back to full verify.
+      const uploads: Array<Promise<void>> = [
+        upload(PROVISION_SCRIPT, "~/.t3-sentinel/provision-base.sh"),
+        upload(WATCHDOG_SCRIPT, "~/.t3-sentinel/watchdog.mjs"),
+      ];
+      if (hasSettingsFile) uploads.push(upload(this.config.t3.settingsFile!, "~/.t3-sentinel/t3-settings.json"));
+      if (hasForwardBin) uploads.push(upload(this.config.klav!.forwardBinaryPath!, "/tmp/klav-forward-bin"));
+      if (hasTailnetUp) uploads.push(upload(this.config.klav!.tailnetUpScriptPath!, "/tmp/klav-tailnet-up"));
+      if (hasLinuxBin) uploads.push(upload(this.config.klav!.linuxBinaryPath!, "/tmp/klav-bin"));
+      if (hasSkill) uploads.push(upload(this.config.klav!.skillPath!, "~/.claude/skills/klav/SKILL.md"));
+      await Promise.all(uploads);
+
+      const klavInstalls: string[] = [];
+      if (hasForwardBin) {
+        klavInstalls.push("sudo install -m 755 -o root -g root /tmp/klav-forward-bin /usr/local/bin/klav-forward && rm -f /tmp/klav-forward-bin");
       }
-      if (isBase && this.config.klav?.tailnetUpScriptPath && existsSync(this.config.klav.tailnetUpScriptPath)) {
-        await upload(this.config.klav.tailnetUpScriptPath, "/tmp/klav-tailnet-up");
-        await execOk("sudo install -m 755 -o root -g root /tmp/klav-tailnet-up /usr/local/sbin/klav-tailnet-up && rm -f /tmp/klav-tailnet-up", 30);
+      if (hasTailnetUp) {
+        klavInstalls.push("sudo install -m 755 -o root -g root /tmp/klav-tailnet-up /usr/local/sbin/klav-tailnet-up && rm -f /tmp/klav-tailnet-up");
       }
-      if (isBase && this.config.klav?.linuxBinaryPath && existsSync(this.config.klav.linuxBinaryPath)) {
-        await upload(this.config.klav.linuxBinaryPath, "/tmp/klav-bin");
-        await execOk("sudo install -m 755 /tmp/klav-bin /usr/local/bin/klav && rm -f /tmp/klav-bin", 30);
+      if (hasLinuxBin) {
+        klavInstalls.push("sudo install -m 755 /tmp/klav-bin /usr/local/bin/klav && rm -f /tmp/klav-bin");
       }
-      if (isBase && this.config.klav?.skillPath && existsSync(this.config.klav.skillPath)) {
-        await execOk("mkdir -p ~/.claude/skills/klav", 30);
-        await upload(this.config.klav.skillPath, "~/.claude/skills/klav/SKILL.md");
+      if (klavInstalls.length > 0) {
+        await execOk(klavInstalls.join(" && "), 60);
       }
 
       if ((isBase && this.config.boat.baseBakeCmd) || project?.bakeCmd) beginStep("install");
@@ -747,15 +772,13 @@ export class LifecycleManager {
       }
 
       beginStep("verify");
-      // Upload the settings template for every bake so T3 runs with the real providerInstances: base bakes need it
-      // for `prepareAcpAgents` / `installProviders`, and project bakes would otherwise re-probe without those
-      // instances and leave the provider status caches inherited from base-t3 stale in the new snapshot.
-      if (this.config.t3.settingsFile && existsSync(this.config.t3.settingsFile)) {
-        await upload(this.config.t3.settingsFile, "~/.t3-sentinel/t3-settings.json");
-      }
-
-      // Ensure zero ephemeral Klav keys ever leak into a golden snapshot
-      await execOk("rm -rf ~/.config/klav/agents", 30);
+      const hubState = this.state.getHub();
+      const useFastProjectBake =
+        !isBase &&
+        opts?.fastProjectBake === true &&
+        fromSnapshot === this.config.boat.baseSnapshot &&
+        effectiveT3Version !== "latest" &&
+        (!hubState || Boolean(hubState.projectTemplates[target]?.shell));
 
       // Update t3, smoke-test t3 serve, optionally pre-prepare ACP agents & provider runtimes, capture templates, then wipe per-VM userdata
       const bakeEnv = [
@@ -763,6 +786,7 @@ export class LifecycleManager {
         `T3_CHANNEL=${shellQuote(effectiveT3Channel)}`,
         `BAKE_CLEAN=1`,
       ];
+      if (useFastProjectBake) bakeEnv.push(`BAKE_FAST=1`);
       if (isBase && this.config.t3.preinstallBrowser === true) bakeEnv.push(`T3_PREINSTALL_BROWSER=1`);
       // Project bakes also report the project's refs and default branch (see provision-base.sh)
       if (project) bakeEnv.push(`BAKE_PROJECT_WORKDIR=${shellQuote(project.workdir)}`);
@@ -781,8 +805,9 @@ export class LifecycleManager {
       const hasProviderWork = acpAgents.length > 0 || providers.length > 0;
       // Verification itself can take up to ~180s (Antigravity validation alone up to 90s)
       const bakeProvisionTimeout = hasProviderWork ? (isBase ? 1200 : 600) : 300;
+      // Ensure zero ephemeral Klav keys ever leak into a golden snapshot, then run provision-base.sh
       const out = await execOk(
-        `${bakeEnv.join(" ")} bash ~/.t3-sentinel/provision-base.sh`,
+        `rm -rf ~/.config/klav/agents && ${bakeEnv.join(" ")} bash ~/.t3-sentinel/provision-base.sh`,
         bakeProvisionTimeout,
       );
       const parsed = lastJsonLine<{
@@ -794,7 +819,9 @@ export class LifecycleManager {
         defaultBranch?: string;
       }>(out);
 
-      if (parsed.descriptor || parsed.authSession) {
+      // Only base bakes (or the very first bake before any template exists) refresh the global
+      // descriptor/auth templates so a background project bake never clobbers base's serverVersion.
+      if ((isBase || !this.state.getTemplates().descriptor) && (parsed.descriptor || parsed.authSession)) {
         this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
       }
       // The project as the bake VM's T3 reported it: the Hub's no-VM answers start from these

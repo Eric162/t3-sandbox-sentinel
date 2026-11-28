@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { SlotAuth, hashToken } from "./auth.ts";
 import type { BoatClient, BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
-import { expandEnvPlaceholders, loadConfig, type SentinelConfig } from "./config.ts";
+import { expandEnvPlaceholders, loadConfig, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import {
   forwarderProbeScript,
@@ -18,7 +18,7 @@ import {
   type KlavClient,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
-import { LifecycleManager, defaultPreviewAllowedHosts } from "./lifecycle.ts";
+import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts } from "./lifecycle.ts";
 import { formatRpcFailure } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
@@ -690,7 +690,19 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).not.toContain("T3_PREINSTALL_BROWSER=1");
     expect(bakeScript()).not.toContain("T3_PREPARE_ACP_AGENTS");
     expect(bakeScript()).not.toContain("T3_INSTALL_PROVIDERS");
+    expect(bakeScript()).not.toContain("BAKE_FAST=1");
     expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile, settingsFile]);
+
+    // Fast project bake passes BAKE_FAST=1 only when the project template is already cached (or no Hub)
+    state.ensureHub("Boat", ["my-app"]);
+    await lifecycle.bake("my-app", { t3Version: "0.1.14", fastProjectBake: true });
+    expect(bakeScript()).not.toContain("BAKE_FAST=1");
+
+    state.updateHub((h) => {
+      h.projectTemplates["my-app"] = { shell: { id: "vm-p1", workspaceRoot: "/home/user/my-app" } };
+    });
+    await lifecycle.bake("my-app", { t3Version: "0.1.14", fastProjectBake: true });
+    expect(bakeScript()).toContain("BAKE_FAST=1");
   });
 
   test("project bakes record the project as the bake VM's T3 reports it: shell row, refs and default branch", async () => {
@@ -8385,25 +8397,29 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       .flatMap((f) => (f.values as Array<Record<string, unknown>>) ?? []);
     expect(chunkVals.map((v) => v.type)).toEqual(["progress", "progress", "complete"]);
     expect(boat.snapshots.has("base-t3")).toBe(true);
-    expect(boat.snapshots.has("env-my-app")).toBe(true);
     expect(boat.execScripts.some((s) => s.includes("T3_VERSION='0.1.12-nightly.20261124.5204'"))).toBe(true);
 
     const desc = (await (await fetch(`${base}/.well-known/t3/environment`, { headers: { host: "boat.boat.example.com" } })).json()) as {
       serverVersion: string;
     };
     expect(desc.serverVersion).toBe("0.1.12-nightly.20261124.5204");
+
+    // Project snapshots rebake in the background right after base-t3 finishes
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(boat.snapshots.has("env-my-app")).toBe(true);
   });
 
   /** Wraps the Hub's `lifecycle.bake` so a test can hold bakes, count them and fail one. */
   function gateBakes(handle: SentinelServerHandle) {
     const original = handle.lifecycle.bake.bind(handle.lifecycle);
-    const calls: Array<{ target: string; version?: string }> = [];
+    const calls: Array<{ target: string; version?: string; fast?: boolean }> = [];
     let release: () => void = () => {};
     let gate: Promise<void> = Promise.resolve();
     const failOnce = new Set<string>();
     handle.lifecycle.bake = async (target, opts) => {
-      calls.push({ target, version: opts?.t3Version });
+      calls.push({ target, version: opts?.t3Version, ...(opts?.fastProjectBake ? { fast: true } : {}) });
       await gate;
+      if (opts?.signal?.aborted) throw new BakeCancelledError();
       if (failOnce.delete(target)) throw new Error(`bake of ${target} failed`);
       return original(target, opts);
     };
@@ -8430,6 +8446,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     const vm = startFakeVmT3Server("vm-upd");
     cleanups.push(() => vm.server.stop(true));
     const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upd-join-");
+    const initialVersion = cfg.t3.version;
     const bakes = gateBakes(handle);
     const client = await connectHubClient(handle, cfg);
     const target = "0.1.12-nightly.20261125.5230";
@@ -8450,10 +8467,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(streamValues.at(-1)).toEqual({ type: "complete", result: { targetVersion: target, method: "boot-service" } });
     expect(streamValues.filter((v) => v.type === "progress").map((v) => v.stage)).toContain("installing");
 
-    // One round for both requests: base-t3 once, env-my-app once
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+
+    // One round for both requests: base-t3 once, env-my-app once (with fast project bake enabled)
     expect(bakes.calls).toEqual([
       { target: "base", version: target },
-      { target: "my-app", version: target },
+      { target: "my-app", version: target, fast: true },
     ]);
     expect(handle.state.getHub()?.selfUpdate?.version).toBe(target);
     expect(await lifecycleServerVersion(client, "life-1")).toBe(target);
@@ -8462,21 +8481,41 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     client.request("again", "server.updateServerWithProgress", { targetVersion: target });
     const again = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "again");
     expect(again.exit).toEqual({ _tag: "Success", value: null });
+    await handle.hub!.waitForSelfUpdateProjectBakes();
     expect(bakes.calls).toHaveLength(2);
     expect(await lifecycleServerVersion(client, "life-2")).toBe(target);
 
-    // The marker survives a restart (StateStore.load rebuilds the hub record field by field)
+    // The marker survives a restart and restores config.t3.version on a fresh HubServer
+    // unless sentinel.yaml was explicitly changed to a different pinned version
     const reloaded = new StateStore(cfg.stateDir, cfg);
     expect(reloaded.getHub()?.selfUpdate).toEqual(handle.state.getHub()?.selfUpdate);
+    const restartedCfg: SentinelConfig = { ...cfg, t3: { ...cfg.t3, version: initialVersion } };
+    const restarted = createSentinelServer(restartedCfg, new MockBoat(), { startBackgroundLoops: false });
+    cleanups.push(() => restarted.stop());
+    expect(restartedCfg.t3.version).toBe(target);
 
-    // A later rebake of any target (e.g. a scheduled one) invalidates the marker
+    const pinnedCfg: SentinelConfig = { ...cfg, t3: { ...cfg.t3, version: "9.9.9" } };
+    const pinned = createSentinelServer(pinnedCfg, new MockBoat(), { startBackgroundLoops: false });
+    cleanups.push(() => pinned.stop());
+    expect(pinnedCfg.t3.version).toBe("9.9.9");
+
+    // A later rebake of a project only invalidates that project (base is NOT re-baked)
     await handle.lifecycle.bake("my-app");
-    client.request("after-rebake", "server.updateServer", { targetVersion: target });
-    await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "after-rebake", 15_000);
-    expect(bakes.calls.filter((c) => c.target === "base")).toHaveLength(2);
+    client.request("after-proj-rebake", "server.updateServer", { targetVersion: target });
+    await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "after-proj-rebake", 15_000);
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(bakes.calls.filter((c) => c.target === "base")).toHaveLength(1);
+    expect(bakes.calls.filter((c) => c.target === "my-app")).toHaveLength(3);
+
+    // A later rebake of base invalidates base and project targets
+    await handle.lifecycle.bake("base");
+    client.request("after-base-rebake", "server.updateServer", { targetVersion: target });
+    await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "after-base-rebake", 15_000);
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(bakes.calls.filter((c) => c.target === "base")).toHaveLength(3);
   });
 
-  test("server update: a different version waits for the round in flight, then runs", async () => {
+  test("server update: a different version waits for the round in flight, cancels stale project bakes, then runs", async () => {
     const vm = startFakeVmT3Server("vm-upd-seq");
     cleanups.push(() => vm.server.stop(true));
     const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upd-seq-");
@@ -8490,7 +8529,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     client.request("second", "server.updateServer", { targetVersion: second });
     client.request("second-dup", "server.updateServer", { targetVersion: second });
     await new Promise((r) => setTimeout(r, 150));
-    // Only the first round has started
+    // Only the first round's base bake has started
     expect(bakes.calls).toEqual([{ target: "base", version: first }]);
     bakes.release();
 
@@ -8498,17 +8537,15 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === id, 15_000);
       expect((exit.exit as { _tag: string })._tag).toBe("Success");
     }
-    expect(bakes.calls.map((c) => `${c.target}@${c.version}`)).toEqual([
-      `base@${first}`,
-      `my-app@${first}`,
-      `base@${second}`,
-      `my-app@${second}`,
-    ]);
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(bakes.calls.filter((c) => c.target === "base").map((c) => c.version)).toEqual([first, second]);
+    expect(bakes.calls.some((c) => c.target === "my-app" && c.version === second)).toBe(true);
     expect(handle.state.getHub()?.selfUpdate?.version).toBe(second);
+    expect(handle.state.getHub()?.selfUpdate?.bakes["my-app"]).toBeDefined();
     expect(await lifecycleServerVersion(client, "life")).toBe(second);
   });
 
-  test("server update: a partial failure sends a typed error and is retried in full next time", async () => {
+  test("server update: a base failure sends a typed error; a background project failure only retries that project", async () => {
     const vm = startFakeVmT3Server("vm-upd-fail");
     cleanups.push(() => vm.server.stop(true));
     const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upd-fail-");
@@ -8516,21 +8553,106 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     const client = await connectHubClient(handle, cfg);
     const target = "0.1.12-nightly.20261125.5230";
 
-    bakes.failOnce.add("my-app");
+    bakes.failOnce.add("base");
     client.request("fails", "server.updateServerWithProgress", { targetVersion: target });
     const failed = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "fails", 15_000);
     expect(failed.exit).toEqual({
       _tag: "Failure",
-      cause: [{ _tag: "Fail", error: { _tag: "ServerSelfUpdateError", reason: "bake of my-app failed" } }],
+      cause: [{ _tag: "Fail", error: { _tag: "ServerSelfUpdateError", reason: "bake of base failed" } }],
     });
-    // base-t3 was rebaked, but the round did not finish: no marker
     expect(handle.state.getHub()?.selfUpdate ?? null).toBeNull();
+    expect(bakes.calls.map((c) => c.target)).toEqual(["base"]);
 
+    // Base succeeds, background project fails: RPC still succeeds and marks base ready
+    bakes.failOnce.add("my-app");
+    client.request("base-ok", "server.updateServer", { targetVersion: target });
+    const baseOk = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "base-ok", 15_000);
+    expect((baseOk.exit as { _tag: string })._tag).toBe("Success");
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(handle.state.getHub()?.selfUpdate?.version).toBe(target);
+    expect(handle.state.getHub()?.selfUpdate?.bakes.base).toBeDefined();
+    expect(handle.state.getHub()?.selfUpdate?.bakes["my-app"]).toBeUndefined();
+
+    // Retrying skips base (already baked!) and only rebakes my-app
     client.request("retry", "server.updateServer", { targetVersion: target });
     const retry = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "retry", 15_000);
     expect((retry.exit as { _tag: string })._tag).toBe("Success");
-    expect(bakes.calls.map((c) => c.target)).toEqual(["base", "my-app", "base", "my-app"]);
-    expect(handle.state.getHub()?.selfUpdate?.version).toBe(target);
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(bakes.calls.map((c) => c.target)).toEqual(["base", "base", "my-app", "my-app"]);
+    expect(handle.state.getHub()?.selfUpdate?.bakes["my-app"]).toBeDefined();
+  });
+
+  test("server update: completes as soon as base is baked, rebakes projects in parallel with bounded concurrency, and skips snapshots already at target version", async () => {
+    const vm = startFakeVmT3Server("vm-upd-par");
+    cleanups.push(() => vm.server.stop(true));
+    const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-hub-upd-par-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const projects: Record<string, ProjectConfig> = {};
+    for (let i = 1; i <= 5; i++) {
+      projects[`repo-${i}`] = { snapshot: `env-repo-${i}`, workdir: `/home/user/repo-${i}` };
+    }
+    const cfg: SentinelConfig = {
+      ...makeTestConfig(0),
+      stateDir: dir,
+      hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 5 },
+      projects,
+    };
+    const boat = new MockBoat();
+    boat.upstreamBaseUrl = `http://127.0.0.1:${vm.server.port}`;
+    const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    handle.hub!.selfUpdateBakeConcurrency = 3;
+
+    const originalBake = handle.lifecycle.bake.bind(handle.lifecycle);
+    let activeProjectBakes = 0;
+    let peakProjectBakes = 0;
+    let releaseProjects: () => void = () => {};
+    const projectGate = new Promise<void>((r) => (releaseProjects = r));
+    const startedProjects: string[] = [];
+    handle.lifecycle.bake = async (target, opts) => {
+      if (target !== "base") {
+        startedProjects.push(target);
+        activeProjectBakes += 1;
+        peakProjectBakes = Math.max(peakProjectBakes, activeProjectBakes);
+        await projectGate;
+        activeProjectBakes -= 1;
+      }
+      return originalBake(target, opts);
+    };
+
+    const client = await connectHubClient(handle, cfg);
+    const target = "0.1.15-nightly.20261128.1000";
+    client.request("upd", "server.updateServerWithProgress", { targetVersion: target, channel: "nightly" });
+
+    // RPC completes immediately after base while all 5 project bakes are still gated
+    const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "upd", 15_000);
+    expect(exit.exit).toEqual({ _tag: "Success", value: null });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(peakProjectBakes).toBe(3);
+    expect(startedProjects).toHaveLength(3);
+
+    releaseProjects();
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(startedProjects.sort()).toEqual(["repo-1", "repo-2", "repo-3", "repo-4", "repo-5"]);
+    expect(peakProjectBakes).toBe(3);
+
+    // Simulating a restart after a partial old-style update: base and repo-1 already carry targetVersion,
+    // repo-2..5 carry an older version -> only repo-2..5 are rebaked
+    const resumedDir = mkdtempSync(join(tmpdir(), "t3-sentinel-hub-upd-resume-"));
+    cleanups.push(() => rmSync(resumedDir, { recursive: true, force: true }));
+    const resumedCfg: SentinelConfig = { ...cfg, stateDir: resumedDir };
+    const resumedHandle = createSentinelServer(resumedCfg, new MockBoat(), { startBackgroundLoops: false });
+    cleanups.push(() => resumedHandle.stop());
+    resumedHandle.state.setBake("base", { snapshot: "base-t3", t3Version: `t3 v${target}`, bakedAt: "2026-11-28T10:00:00.000Z" });
+    resumedHandle.state.setBake("repo-1", { snapshot: "env-repo-1", t3Version: `t3 v${target}`, bakedAt: "2026-11-28T10:05:00.000Z" });
+    resumedHandle.state.setBake("repo-2", { snapshot: "env-repo-2", t3Version: "t3 v0.1.14", bakedAt: "2026-11-27T10:00:00.000Z" });
+    const resumedBakes = gateBakes(resumedHandle);
+    const resumedClient = await connectHubClient(resumedHandle, resumedCfg);
+    resumedClient.request("resume", "server.updateServer", { targetVersion: target });
+    const resumedExit = await resumedClient.waitForFrame((f) => f._tag === "Exit" && f.requestId === "resume", 15_000);
+    expect((resumedExit.exit as { _tag: string })._tag).toBe("Success");
+    await resumedHandle.hub!.waitForSelfUpdateProjectBakes();
+    expect(resumedBakes.calls.map((c) => c.target).sort()).toEqual(["repo-2", "repo-3", "repo-4", "repo-5"]);
   });
 
   test("Streamable HTTP /mcp: machine token, 0-VM idle reads, async <2s launch, queued sends, pending requests, and archive -> $0/hr destroy", async () => {
@@ -9679,11 +9801,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const client = await connectHubClient(handle, cfg);
       const a = auditor(client, "self-update");
       const target = "0.1.13-nightly.20261125.5245";
-      bakes.failOnce.add("my-app");
+      bakes.failOnce.add("base");
       const failed = await a.call("server.updateServer", { targetVersion: target });
       expect(failed!.exit!.cause[0].error._tag).toBe("ServerSelfUpdateError");
       client.request("progress", "server.updateServerWithProgress", { targetVersion: target });
       const done = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "progress", 15_000);
+      await handle.hub!.waitForSelfUpdateProjectBakes();
       const chunks = client.inbox.filter((f) => f.requestId === "progress");
       for (const f of chunks) a.check("server.updateServerWithProgress", f);
       a.check("server.updateServerWithProgress", done);

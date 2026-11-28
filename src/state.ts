@@ -136,12 +136,14 @@ export interface HubProjectTemplate {
   defaultBranch?: string;
 }
 
-/** The last `server.updateServer` round that rebaked every golden snapshot (base + each project's own). */
+/** The last `server.updateServer` round: base snapshot baked plus each project snapshot baked for it. */
 export interface HubSelfUpdateRecord {
   version: string;
   channel: "stable" | "nightly";
   completedAt: string;
-  /** `bakedAt` of each bake target's snapshot when the round finished; a later rebake of any target invalidates it. */
+  /** `config.t3.version` when the update ran, so restarts restore `version` unless sentinel.yaml changed. */
+  fromConfigVersion?: string;
+  /** `bakedAt` of each bake target's snapshot when baked for this version; a later rebake invalidates that target. */
   bakes: Record<string, string>;
 }
 
