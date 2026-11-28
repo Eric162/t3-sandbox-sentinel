@@ -9,6 +9,7 @@ import { LifecycleManager, defaultPreviewAllowedHosts } from "./lifecycle.ts";
 import { UpstreamMcpProxy, buildVmMcpServersManifest } from "./mcp-proxy.ts";
 import { BoatApiProvider } from "./providers/boat-api.ts";
 import { asSandboxProvider } from "./providers/types.ts";
+import { SelfUpdater } from "./self-update.ts";
 import { StateStore } from "./state.ts";
 import { buildRemoveSyncedFilesScript, diffSyncDirs, scanSyncDirs } from "./sync-dirs.ts";
 
@@ -800,5 +801,81 @@ hub:
     // Now 3/3 are sb_pinned (pinned), sb_running (running), sb_running2 (running): none may be evicted!
     const limitErr2 = await hub.ensureHubCapacityForLaunch();
     expect(limitErr2).toContain("Hub sandbox limit reached (3/3)");
+  });
+});
+
+describe("Sentinel automatic self-update (SelfUpdater)", () => {
+  test("detects fast-forward update on clean main, defers when busy, pulls + installs deps when lockfile changes, and triggers restart", async () => {
+    const cmds: string[] = [];
+    let busy: string | null = "1 active bake(s)";
+    let restarted = false;
+    let pulled = false;
+
+    const updater = new SelfUpdater(
+      { enabled: true, autoApply: true, branch: "main", checkIntervalMinutes: 30 },
+      {
+        repoDir: "/tmp/fake-repo",
+        restartDelayMs: 5,
+        isBusy: () => busy,
+        onRestart: () => {
+          restarted = true;
+        },
+        runCmd: async (cmd) => {
+          const line = cmd.join(" ");
+          cmds.push(line);
+          if (line === "git rev-parse --is-inside-work-tree") return { exitCode: 0, stdout: "true\n", stderr: "" };
+          if (line === "git rev-parse --abbrev-ref HEAD") return { exitCode: 0, stdout: "main\n", stderr: "" };
+          if (line === "git rev-parse --short HEAD") return { exitCode: 0, stdout: pulled ? "def5678\n" : "abc1234\n", stderr: "" };
+          if (line === "git status --porcelain") return { exitCode: 0, stdout: "", stderr: "" };
+          if (line === "git fetch --quiet origin main") return { exitCode: 0, stdout: "", stderr: "" };
+          if (line === "git rev-parse --short origin/main") return { exitCode: 0, stdout: "def5678\n", stderr: "" };
+          if (line === "git rev-list --count HEAD..origin/main") return { exitCode: 0, stdout: pulled ? "0\n" : "2\n", stderr: "" };
+          if (line === "git merge-base --is-ancestor HEAD origin/main") return { exitCode: 0, stdout: "", stderr: "" };
+          if (line === "git diff --name-only HEAD..origin/main") return { exitCode: 0, stdout: "package.json\nsrc/hub.ts\n", stderr: "" };
+          if (line === "git pull --ff-only origin main") {
+            pulled = true;
+            return { exitCode: 0, stdout: "Updating abc1234..def5678\n", stderr: "" };
+          }
+          if (cmd[1] === "install" && cmd[2] === "--frozen-lockfile") return { exitCode: 0, stdout: "installed\n", stderr: "" };
+          return { exitCode: 1, stdout: "", stderr: `unexpected cmd: ${line}` };
+        },
+      },
+    );
+
+    // 1. Busy -> deferred safely without pulling
+    const deferred = await updater.apply();
+    expect(deferred).toMatchObject({ ok: true, updated: false, deferred: true, fromCommit: "abc1234", toCommit: "def5678" });
+    expect(pulled).toBe(false);
+    expect(restarted).toBe(false);
+
+    // 2. Idle -> pulls, installs deps because package.json changed, and schedules restart
+    busy = null;
+    const applied = await updater.apply();
+    expect(applied).toMatchObject({ ok: true, updated: true, fromCommit: "abc1234", toCommit: "def5678", restarting: true });
+    expect(cmds.some((c) => c.includes("install --frozen-lockfile"))).toBe(true);
+    await Bun.sleep(25);
+    expect(restarted).toBe(true);
+  });
+
+  test("refuses auto-update on non-main branch or dirty worktree", async () => {
+    const updater = new SelfUpdater(
+      { enabled: true, autoApply: true, branch: "main" },
+      {
+        repoDir: "/tmp/fake-repo",
+        runCmd: async (cmd) => {
+          const line = cmd.join(" ");
+          if (line === "git rev-parse --is-inside-work-tree") return { exitCode: 0, stdout: "true\n", stderr: "" };
+          if (line === "git rev-parse --abbrev-ref HEAD") return { exitCode: 0, stdout: "feat/wip\n", stderr: "" };
+          if (line === "git rev-parse --short HEAD") return { exitCode: 0, stdout: "abc1234\n", stderr: "" };
+          if (line === "git status --porcelain") return { exitCode: 0, stdout: "", stderr: "" };
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    );
+    const status = await updater.check();
+    expect(status.eligible).toBe(false);
+    expect(status.ineligibleReason).toContain("feat/wip");
+    const res = await updater.apply();
+    expect(res.ok).toBe(false);
   });
 });

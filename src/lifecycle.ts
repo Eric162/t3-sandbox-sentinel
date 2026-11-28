@@ -118,6 +118,13 @@ export class LifecycleManager {
   /** Called when the reaper finds a Hub sandbox stopped outside the Hub (its watchdog's backstop). */
   onHubSandboxStopped?: (sandboxId: string) => void;
 
+  /** Returns true while a snapshot bake or VM spawn is actively running (used to defer automatic self-updates). */
+  hasActiveWork(): string | null {
+    if (this.inFlightBakes.size > 0) return `${this.inFlightBakes.size} active bake(s)`;
+    if (this.inFlightSpawns.size > 0) return `${this.inFlightSpawns.size} in-flight spawn(s)`;
+    return null;
+  }
+
   /** Protect a newly created Hub VM from orphan reaping while it is still provisioning. */
   trackInFlightSandbox(sandboxId: string): void {
     this.inFlightSpawns.add(sandboxId);
@@ -819,6 +826,12 @@ export class LifecycleManager {
         console.log(`[bake] running bakeCmd for ${target}...`);
         await execOk(project.bakeCmd, 900);
       }
+      if (project?.workdir) {
+        await execOk(
+          `test -d ${shellQuote(project.workdir)} || { echo "[bake] project workdir ${project.workdir} is missing after bakeCmd; refusing to save broken snapshot" >&2; exit 1; }`,
+          15,
+        );
+      }
 
       beginStep("verify");
       const hubState = this.state.getHub();
@@ -1248,6 +1261,20 @@ export class LifecycleManager {
     const repoSyncStartedAt = Date.now();
     const repoSync = runsRepoSync ? await this.syncRepoToRemote(sandboxId, projectName, project!) : undefined;
     const repoSyncMs = Date.now() - repoSyncStartedAt;
+
+    // Self-heal if a project snapshot somehow missed `project.workdir` (prevents T3 project.create HTTP 500)
+    if (repoSync?.status === "skipped" && repoSync.reason === "no-workdir" && project) {
+      if (project.repo) {
+        console.warn(`[sync] ${projectName} on ${sandboxId}: ${project.workdir} missing in snapshot; cloning ${project.repo} as fallback`);
+        await this.boat.execOk(
+          sandboxId,
+          `mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
+          180,
+        );
+      } else {
+        await this.boat.execOk(sandboxId, `mkdir -p ${shellQuote(project.workdir)}`, 15);
+      }
+    }
 
     if (placeEnvAfterSync) await placeEnvAfterSync();
 

@@ -295,6 +295,19 @@ export interface SecurityConfig {
   disableRateLimit?: boolean;
 }
 
+export interface SelfUpdateConfig {
+  /** Periodically check git remote for new Sentinel versions (default `true`). */
+  enabled?: boolean;
+  /** Automatically fast-forward pull + restart when clean on `branch` and no bakes/spawns are active (default `true`). */
+  autoApply?: boolean;
+  /** Git remote name (default `"origin"`). */
+  remote?: string;
+  /** Git branch to track (default `"main"`). */
+  branch?: string;
+  /** How often to check for updates, in minutes (default `60`, minimum `5`). */
+  checkIntervalMinutes?: number;
+}
+
 export interface SentinelConfig {
   domain: string;
   controlHost: string;
@@ -378,6 +391,8 @@ export interface SentinelConfig {
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
   provider?: SandboxProviderConfig;
   /** Optional link security hardening (Cloudflare Access JWT verification + rate limiting). */
+  /** Optional automatic Sentinel self-update from git remote (defaults to enabled on clean `main` checkouts). */
+  selfUpdate?: SelfUpdateConfig;
   security?: SecurityConfig;
   /**
    * Wake behavior for sleeping slots:
@@ -660,6 +675,21 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
+  let selfUpdate: SelfUpdateConfig | undefined;
+  if (parsed.selfUpdate && typeof parsed.selfUpdate === "object") {
+    const raw = parsed.selfUpdate as Record<string, unknown>;
+    const rawMins = raw.checkIntervalMinutes;
+    const checkIntervalMinutes =
+      rawMins !== undefined && rawMins !== null && rawMins !== "" ? Math.max(5, Number(rawMins)) : undefined;
+    selfUpdate = {
+      ...(typeof raw.enabled === "boolean" ? { enabled: raw.enabled } : {}),
+      ...(typeof raw.autoApply === "boolean" ? { autoApply: raw.autoApply } : {}),
+      ...(typeof raw.remote === "string" && raw.remote.trim() ? { remote: raw.remote.trim() } : {}),
+      ...(typeof raw.branch === "string" && raw.branch.trim() ? { branch: raw.branch.trim() } : {}),
+      ...(checkIntervalMinutes !== undefined && Number.isFinite(checkIntervalMinutes) ? { checkIntervalMinutes } : {}),
+    };
+  }
+
   let security: SecurityConfig | undefined;
   if (parsed.security) {
     const cfa = parsed.security.cloudflareAccess;
@@ -744,6 +774,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     mcpProxy,
     hub,
     provider,
+    selfUpdate,
     security,
     wakePolicy,
     slots,

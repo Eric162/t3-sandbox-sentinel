@@ -23,6 +23,7 @@ import { runStdioMcp } from "./mcp.ts";
 import { UpstreamMcpProxy } from "./mcp-proxy.ts";
 import { SlotProxy, type WsData } from "./proxy.ts";
 import { AuthRateLimiter, applySecurityHeaders } from "./security.ts";
+import { SelfUpdater } from "./self-update.ts";
 import { StateStore } from "./state.ts";
 
 export type ServerWsData = WsData | HubSocketData | PortGatewayWsData;
@@ -37,13 +38,20 @@ export interface SentinelServerHandle {
   jobs: JobManager;
   boatOAuth?: BoatOAuthManager;
   dashboardAuth?: DashboardAuth;
+  selfUpdater?: SelfUpdater;
   stop: () => void;
 }
 
 export function createSentinelServer(
   config: SentinelConfig,
   providerOrLegacy?: SandboxProvider | LegacyBoatClient,
-  opts: { startBackgroundLoops?: boolean; klav?: KlavClient; boatOAuth?: BoatOAuthManager; dashboardAuth?: DashboardAuth } = {},
+  opts: {
+    startBackgroundLoops?: boolean;
+    klav?: KlavClient;
+    boatOAuth?: BoatOAuthManager;
+    dashboardAuth?: DashboardAuth;
+    selfUpdater?: SelfUpdater;
+  } = {},
 ): SentinelServerHandle {
   const boatOAuth =
     opts.boatOAuth ??
@@ -70,13 +78,24 @@ export function createSentinelServer(
   const proxy = new SlotProxy(config, state, lifecycle, rateLimiter);
   const hub = config.hub ? new HubServer(config, state, provider, lifecycle, klav, rateLimiter) : undefined;
   const jobs = new JobManager();
-  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter, boatOAuth, dashboardAuth);
+  let stopFn: () => void = () => {};
+  const selfUpdater =
+    opts.selfUpdater ??
+    new SelfUpdater(config.selfUpdate, {
+      isBusy: () => lifecycle.hasActiveWork() ?? hub?.hasInFlightActivity() ?? null,
+      onRestart: () => {
+        stopFn();
+        process.exit(0);
+      },
+    });
+  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter, boatOAuth, dashboardAuth, selfUpdater);
   const llmProxy = config.llmProxy ? new LlmProxy(config.llmProxy, state, rateLimiter) : null;
   const mcpProxy = config.mcpProxy ? new UpstreamMcpProxy(config.mcpProxy, state, rateLimiter) : null;
 
   if (opts.startBackgroundLoops !== false) {
     lifecycle.startBackgroundLoops();
     hub?.startBackgroundLoops();
+    selfUpdater.start();
   }
 
   const slotWs = proxy.wsHandlers();
@@ -152,6 +171,14 @@ export function createSentinelServer(
     },
   });
 
+  stopFn = () => {
+    selfUpdater.stop();
+    hub?.stop();
+    lifecycle.stopBackgroundLoops();
+    dashboardAuth?.close();
+    server.stop(true);
+  };
+
   return {
     server,
     state,
@@ -162,12 +189,8 @@ export function createSentinelServer(
     jobs,
     boatOAuth,
     dashboardAuth,
-    stop: () => {
-      hub?.stop();
-      lifecycle.stopBackgroundLoops();
-      dashboardAuth?.close();
-      server.stop(true);
-    },
+    selfUpdater,
+    stop: stopFn,
   };
 }
 
@@ -371,9 +394,15 @@ async function main(): Promise<void> {
       break;
     }
 
+    case "self-update": {
+      const res = await callControlApi(localBase, config.controlSecret, "/api/self-update/apply", { force: rest.includes("--force") });
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

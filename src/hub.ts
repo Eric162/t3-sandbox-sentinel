@@ -1377,6 +1377,14 @@ export class HubServer {
     }
   }
 
+  /** Non-null reason when the Hub is mid-spawn or mid-wake (used to defer automatic Sentinel self-updates). */
+  hasInFlightActivity(): string | null {
+    if (this.inFlightSpawns.size > 0) return `${this.inFlightSpawns.size} Hub VM spawn(s) in flight`;
+    if (this.inFlightWakes.size > 0) return `${this.inFlightWakes.size} Hub VM wake(s) in flight`;
+    if (this.destroyingSandboxes.size > 0) return `${this.destroyingSandboxes.size} Hub VM teardown(s) in flight`;
+    return null;
+  }
+
   /** Turns parked VMs past `parkedTtlMs` into read-only chats and auto-archives old idle sandboxes; runs with the reaper's period. */
   startBackgroundLoops(): void {
     if (this.parkedSweepTimer || !this.config.hub) return;

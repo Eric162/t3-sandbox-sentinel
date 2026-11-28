@@ -16,6 +16,7 @@ import {
   type AuthRateLimiter,
 } from "./security.ts";
 import { buildAutoProjectConfig, type StateStore } from "./state.ts";
+import type { SelfUpdater } from "./self-update.ts";
 
 /**
  * Control plane served on `https://ctrl.<domain>`:
@@ -37,6 +38,7 @@ export class ControlPlane {
     private readonly rateLimiter?: AuthRateLimiter,
     private readonly boatOAuth?: BoatOAuthManager,
     private readonly dashboardAuth?: DashboardAuth,
+    private readonly selfUpdater?: SelfUpdater,
   ) {
     if (config.security?.cloudflareAccess) {
       this.cfAccess = new CloudflareAccessVerifier(config.security.cloudflareAccess);
@@ -252,11 +254,28 @@ export class ControlPlane {
           mcpProxy: this.config.mcpProxy
             ? { host: this.config.mcpProxy.host, servers: Object.keys(this.config.mcpProxy.servers).sort() }
             : null,
+          selfUpdate: this.selfUpdater ? this.selfUpdater.getStatus() : null,
           ...(hubInfo ? { hub: hubInfo } : {}),
           slots,
           projects,
           pendingDeletes: this.state.listPendingDeletes().length,
         });
+      }
+
+      if (req.method === "GET" && path === "/api/self-update") {
+        return Response.json(this.selfUpdater ? this.selfUpdater.getStatus() : { enabled: false });
+      }
+
+      if (req.method === "POST" && path === "/api/self-update/check") {
+        if (!this.selfUpdater) return Response.json({ ok: false, error: "self_update_unavailable" }, { status: 400 });
+        return Response.json({ ok: true, ...(await this.selfUpdater.check()) });
+      }
+
+      if (req.method === "POST" && path === "/api/self-update/apply") {
+        if (!this.selfUpdater) return Response.json({ ok: false, error: "self_update_unavailable" }, { status: 400 });
+        const body = (await req.json().catch(() => ({}))) as { force?: boolean };
+        const result = await this.selfUpdater.apply({ force: body.force === true });
+        return Response.json(result, { status: result.ok ? 200 : 400 });
       }
 
       if (req.method === "GET" && path === "/api/jobs") {
@@ -604,6 +623,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
   </div>
 
   <div id="dashboardContent" style="display:none">
+    <div id="selfUpdate"></div>
     <div id="boatOAuth"></div>
     <div id="hub"></div>
 
@@ -732,6 +752,27 @@ function renderDashboardHtml(config: SentinelConfig): string {
       if (!authState.user && !tokenEl.value.trim()) return;
       try {
         const data = await api('/api/status');
+        // -1. Sentinel Self-Update banner (shows when update available)
+        const su = data.selfUpdate;
+        if (su && su.updateAvailable) {
+          document.getElementById('selfUpdate').innerHTML = \`
+            <div class="card">
+              <div class="row">
+                <div class="row-left">
+                  <strong>Sentinel Update Available</strong>
+                  <span class="badge running">\${esc(su.currentCommit || '?')} → \${esc(su.latestCommit || '?')} (\${su.commitsBehind} commit\${su.commitsBehind === 1 ? '' : 's'})</span>
+                </div>
+                <div class="row-left">
+                  <button class="primary sm" onclick="applySelfUpdate()">Update &amp; Restart</button>
+                </div>
+              </div>
+              <div class="meta">\${su.autoApply ? 'Auto-update is enabled (will apply automatically when idle).' : 'Click Update & Restart to apply now.'}</div>
+            </div>
+          \`;
+        } else {
+          document.getElementById('selfUpdate').innerHTML = '';
+        }
+
         // 0. Sign in with Boat (OAuth 2 + PKCE) card
         const oa = data.boatOAuth;
         if (oa && oa.configured) {
@@ -910,6 +951,15 @@ function renderDashboardHtml(config: SentinelConfig): string {
         toast('Snapshot ' + r.snapshot + ' updated (' + r.t3Version + ').');
         load();
       } catch (e) { toast('Error: ' + e.message); }
+    }
+    async function applySelfUpdate() {
+      try {
+        toast('Updating Sentinel and restarting...');
+        const r = await api('/api/self-update/apply', { force: false });
+        if (r.deferred) return toast('Update deferred: ' + (r.reason || 'busy'));
+        if (r.updated) toast('Updated ' + (r.fromCommit || '') + ' → ' + (r.toCommit || '') + '. Restarting...');
+        else toast('Sentinel is already up to date.');
+      } catch (e) { toast('Update failed: ' + e.message); }
     }
     async function startBoatOAuth() {
       try {

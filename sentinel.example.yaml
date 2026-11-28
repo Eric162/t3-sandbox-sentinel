@@ -16,6 +16,14 @@ controlSecret: ${CONTROL_SECRET}
 # Optional push notification webhook (e.g., https://ntfy.sh/your-private-topic)
 # notifyUrl: https://ntfy.sh/t3-boat-alerts
 
+# Automatic Sentinel self-updates (checks origin/main every 60 min; fast-forwards & cleanly
+# restarts only when on a clean `main` checkout and no bakes/spawns are running).
+# selfUpdate:
+#   enabled: true
+#   autoApply: true
+#   branch: main
+#   checkIntervalMinutes: 60
+
 # Recommended: Single-Environment Hub Multiplexer (1 Environment -> up to N parallel disposable Boat VMs)
 # Pair `https://boat.example.com` ONCE on T3 Desktop & ONCE on T3 Mobile.
 # Every new chat automatically spawns 1 fresh isolated Boat VM; archiving it destroys ONLY that VM, settling it parks it.
