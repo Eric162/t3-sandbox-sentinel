@@ -9,8 +9,10 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/index.ts";
+import { BoatOAuthManager } from "./boat-oauth.ts";
 import { loadConfig, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
+import { DashboardAuth } from "./dashboard-auth.ts";
 import { HubServer, type HubMediaWsData, type HubSocketData, type HubTunnelWsData, type HubWsData } from "./hub.ts";
 import type { PortGatewayWsData } from "./hub-port-gateway.ts";
 import { JobManager } from "./jobs.ts";
@@ -18,6 +20,7 @@ import { KlavCliProvider, type KlavClient } from "./klav.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import { LlmProxy } from "./llm-proxy.ts";
 import { runStdioMcp } from "./mcp.ts";
+import { UpstreamMcpProxy } from "./mcp-proxy.ts";
 import { SlotProxy, type WsData } from "./proxy.ts";
 import { AuthRateLimiter, applySecurityHeaders } from "./security.ts";
 import { StateStore } from "./state.ts";
@@ -32,15 +35,34 @@ export interface SentinelServerHandle {
   hub?: HubServer;
   control: ControlPlane;
   jobs: JobManager;
+  boatOAuth?: BoatOAuthManager;
+  dashboardAuth?: DashboardAuth;
   stop: () => void;
 }
 
 export function createSentinelServer(
   config: SentinelConfig,
   providerOrLegacy?: SandboxProvider | LegacyBoatClient,
-  opts: { startBackgroundLoops?: boolean; klav?: KlavClient } = {},
+  opts: { startBackgroundLoops?: boolean; klav?: KlavClient; boatOAuth?: BoatOAuthManager; dashboardAuth?: DashboardAuth } = {},
 ): SentinelServerHandle {
-  const provider = providerOrLegacy ? asSandboxProvider(providerOrLegacy) : createSandboxProvider(config);
+  const boatOAuth =
+    opts.boatOAuth ??
+    (config.provider?.type === "boat-api" && config.provider.clientId
+      ? new BoatOAuthManager(config.stateDir, {
+          clientId: config.provider.clientId,
+          clientSecret: config.provider.clientSecret,
+          redirectUri: config.provider.redirectUri ?? `https://${config.controlHost}/auth/boat/callback`,
+          scopes: config.provider.scopes,
+          apiBaseUrl: config.provider.baseUrl,
+          oauthBaseUrl: config.provider.oauthBaseUrl,
+        })
+      : undefined);
+  const dashboardAuth =
+    opts.dashboardAuth ??
+    (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(config, { boatOAuth }) : undefined);
+  const provider = providerOrLegacy
+    ? asSandboxProvider(providerOrLegacy)
+    : createSandboxProvider(config, { boatOAuth });
   const state = new StateStore(config.stateDir, config);
   const klav = opts.klav ?? (config.klav ? new KlavCliProvider(config.klav) : undefined);
   const rateLimiter = config.security?.disableRateLimit ? undefined : new AuthRateLimiter();
@@ -48,8 +70,9 @@ export function createSentinelServer(
   const proxy = new SlotProxy(config, state, lifecycle, rateLimiter);
   const hub = config.hub ? new HubServer(config, state, provider, lifecycle, klav, rateLimiter) : undefined;
   const jobs = new JobManager();
-  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter);
+  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter, boatOAuth, dashboardAuth);
   const llmProxy = config.llmProxy ? new LlmProxy(config.llmProxy, state, rateLimiter) : null;
+  const mcpProxy = config.mcpProxy ? new UpstreamMcpProxy(config.mcpProxy, state, rateLimiter) : null;
 
   if (opts.startBackgroundLoops !== false) {
     lifecycle.startBackgroundLoops();
@@ -67,6 +90,9 @@ export function createSentinelServer(
       const host = (req.headers.get("host") ?? "").split(":")[0].toLowerCase();
       if (llmProxy && config.llmProxy && host === config.llmProxy.host) {
         return llmProxy.handle(req);
+      }
+      if (mcpProxy && config.mcpProxy && host === config.mcpProxy.host) {
+        return mcpProxy.handle(req);
       }
       if (hub && config.hub && host === config.hub.host) {
         return hub.handleHttp(req, srv as unknown as Bun.Server<HubSocketData>);
@@ -134,9 +160,12 @@ export function createSentinelServer(
     hub,
     control,
     jobs,
+    boatOAuth,
+    dashboardAuth,
     stop: () => {
       hub?.stop();
       lifecycle.stopBackgroundLoops();
+      dashboardAuth?.close();
       server.stop(true);
     },
   };
@@ -335,9 +364,16 @@ async function main(): Promise<void> {
       break;
     }
 
+    case "boat-login": {
+      const res = await callControlApi(localBase, config.controlSecret, "/api/boat/oauth/start", {});
+      console.log(`\nOpen this URL in your browser to Sign in with Boat:\n`);
+      console.log(`  ${res.url}\n`);
+      break;
+    }
+
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

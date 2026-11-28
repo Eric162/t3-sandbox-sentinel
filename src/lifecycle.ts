@@ -19,7 +19,9 @@ import {
   type BundleFile,
   type ProvisionBundle,
 } from "./provision-bundle.ts";
+import { buildVmMcpServersManifest } from "./mcp-proxy.ts";
 import { buildRepoSyncScript, describeRepoSync, parseRepoSyncOutput, type RepoSyncResult } from "./repo-sync.ts";
+import { buildRemoveSyncedFilesScript, diffSyncDirs, scanSyncDirs, type SyncedFilesManifest } from "./sync-dirs.ts";
 import type { SlotRecord, StateStore } from "./state.ts";
 import { T3ReleaseResolver } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
@@ -248,6 +250,7 @@ export class LifecycleManager {
         const sandboxName = `${this.config.boat.sandboxPrefix}${slotName}-${Date.now().toString(36)}`;
         const perSandboxWatchdogSecret = randomToken(32);
         const perSandboxLlmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+        const perSandboxMcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
 
         this.state.updateSlot(slotName, (s) => {
           s.phase = "provisioning";
@@ -286,6 +289,7 @@ export class LifecycleManager {
             true,
             !supportsSnapshots,
             klavTask ?? undefined,
+            perSandboxMcpToken,
           );
 
           const endpoint = await this.boat.exposePort(sandboxId, 3773, {
@@ -297,6 +301,7 @@ export class LifecycleManager {
             s.sandboxId = sandboxId;
             s.watchdogSecret = perSandboxWatchdogSecret;
             s.llmToken = perSandboxLlmToken;
+            s.mcpToken = perSandboxMcpToken;
             s.klavAgentName = klavAgentName;
             s.upstreamUrl = endpoint.url;
             s.upstreamHeaders = endpoint.headers ?? null;
@@ -379,6 +384,7 @@ export class LifecycleManager {
             s.sandboxId = null;
             s.watchdogSecret = null;
             s.llmToken = null;
+      s.mcpToken = null;
             s.klavAgentName = null;
             s.t3ProjectId = null;
             s.upstreamUrl = null;
@@ -428,6 +434,7 @@ export class LifecycleManager {
             s.sandboxId = null;
             s.watchdogSecret = null;
             s.llmToken = null;
+      s.mcpToken = null;
             s.klavAgentName = null;
             s.t3ProjectId = null;
             s.upstreamUrl = null;
@@ -557,6 +564,7 @@ export class LifecycleManager {
       s.sandboxId = null;
       s.watchdogSecret = null;
       s.llmToken = null;
+      s.mcpToken = null;
       s.klavAgentName = null;
       s.t3ProjectId = null;
       s.project = null;
@@ -766,6 +774,41 @@ export class LifecycleManager {
         await execOk(klavInstalls.join(" && "), 60);
       }
 
+      // Bake content-hashed syncDirs (e.g. skills) into base-t3 so new VMs upload 0 bytes when unchanged
+      let bakedSyncManifest: SyncedFilesManifest | undefined;
+      if (isBase && (this.config.boat.syncDirs?.length ?? 0) > 0) {
+        const scanned = scanSyncDirs(this.config.boat.syncDirs!);
+        const prevManifest = this.state.getBake("base")?.syncManifest;
+        const syncDiff =
+          fromSnapshot === this.config.boat.baseSnapshot
+            ? diffSyncDirs(scanned, prevManifest)
+            : { unchanged: scanned.entries.size === 0, changed: Array.from(scanned.entries.values()).map((e) => ({ source: e.localPath, dest: e.remotePath, mode: e.mode })), removed: [], totalFiles: scanned.entries.size };
+        if (!syncDiff.unchanged) {
+          if (syncDiff.changed.length > 0) {
+            const syncBundle = buildProvisionBundle(syncDiff.changed);
+            const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-syncbake-"));
+            try {
+              chmodSync(localDir, 0o700);
+              const localArchive = join(localDir, "sync.tar");
+              writeFileSync(localArchive, syncBundle.archive, { mode: 0o600 });
+              await upload(localArchive, syncBundle.remoteArchive);
+            } finally {
+              rmSync(localDir, { recursive: true, force: true });
+            }
+            await execOk(syncBundle.placeScript, 120);
+          }
+          if (syncDiff.removed.length > 0) {
+            await execOk(buildRemoveSyncedFilesScript(syncDiff.removed), 30);
+          }
+          console.log(
+            `[bake] synced ${syncDiff.changed.length} changed, ${syncDiff.removed.length} removed file(s) from syncDirs into base (hash=${scanned.manifest.rootHash.slice(0, 12)})`,
+          );
+        } else if (scanned.entries.size > 0) {
+          console.log(`[bake] syncDirs unchanged (${scanned.entries.size} files, hash=${scanned.manifest.rootHash.slice(0, 12)})`);
+        }
+        bakedSyncManifest = scanned.manifest;
+      }
+
       if ((isBase && this.config.boat.baseBakeCmd) || project?.bakeCmd) beginStep("install");
       if (isBase && this.config.boat.baseBakeCmd) {
         console.log(`[bake] running baseBakeCmd...`);
@@ -857,7 +900,12 @@ export class LifecycleManager {
       endStep("done");
 
       const t3Version = parsed.t3Version ?? "unknown";
-      this.state.setBake(target, { snapshot: snapshotName, t3Version, bakedAt: new Date().toISOString() });
+      this.state.setBake(target, {
+        snapshot: snapshotName,
+        t3Version,
+        bakedAt: new Date().toISOString(),
+        ...(bakedSyncManifest ? { syncManifest: bakedSyncManifest } : {}),
+      });
       console.log(`[bake] snapshot "${snapshotName}" ready (${t3Version})`);
       return { snapshot: snapshotName, t3Version };
     } finally {
@@ -933,6 +981,7 @@ export class LifecycleManager {
         this.state.updateHubSandbox(hubSb.sandboxId, (s) => {
           s.phase = "sleeping";
           s.llmToken = null;
+      s.mcpToken = null;
           // Stopped by its own watchdog (idle backstop), not parked by the Hub
           s.parkedAt = null;
           if (endKlav) s.klavAgentName = null;
@@ -1049,6 +1098,7 @@ export class LifecycleManager {
     project: ProjectConfig | undefined;
     watchdogSecret: string;
     llmToken: string | null;
+    mcpToken?: string | null;
     mintToken: boolean;
     /** Resolved overload thresholds for the in-VM watchdog; omitted when disabled or already at target size. */
     autoUpsize?: ResolvedAutoUpsizeConfig | null;
@@ -1088,7 +1138,7 @@ export class LifecycleManager {
     /** How long provisioning waited on `beforeBoot` (Klav still running after the files were placed). */
     klavWaitMs?: number;
   }> {
-    const { sandboxId, watchdogSlotKey, environmentId, label, projectName, project, watchdogSecret, llmToken, mintToken } = opts;
+    const { sandboxId, watchdogSlotKey, environmentId, label, projectName, project, watchdogSecret, llmToken, mcpToken, mintToken } = opts;
     // Stored sign-ins are only staged on providers with a file transfer (`download`): elsewhere the
     // upload would carry the token inside the provider's exec request bodies
     const canStageSessions = typeof this.boat.download === "function";
@@ -1132,6 +1182,24 @@ export class LifecycleManager {
             2,
           )
         : null;
+    const mcpServersManifest =
+      this.config.mcpProxy && mcpToken && Object.keys(this.config.mcpProxy.servers).length > 0
+        ? JSON.stringify(buildVmMcpServersManifest(this.config.mcpProxy, mcpToken), null, 2)
+        : null;
+    const syncDirs = this.config.boat.syncDirs ?? [];
+    const syncDiff =
+      syncDirs.length > 0
+        ? diffSyncDirs(scanSyncDirs(syncDirs), this.state.getBake("base")?.syncManifest)
+        : null;
+    if (syncDiff) {
+      if (syncDiff.unchanged && syncDiff.totalFiles > 0) {
+        console.log(`[sync-dirs] ${sandboxId}: unchanged (${syncDiff.totalFiles} files in snapshot; 0 bytes uploaded)`);
+      } else if (!syncDiff.unchanged) {
+        console.log(
+          `[sync-dirs] ${sandboxId}: delta +${syncDiff.changed.length} changed, -${syncDiff.removed.length} removed (of ${syncDiff.totalFiles} files)`,
+        );
+      }
+    }
     const runsRepoSync = !!(opts.syncRepoToRemote && project);
     const envFile =
       project?.envFile && existsSync(project.envFile)
@@ -1147,6 +1215,9 @@ export class LifecycleManager {
         staged,
         bootSecrets,
         claudeSettings,
+        mcpServersManifest,
+        extraFiles: syncDiff?.changed ?? [],
+        removedFiles: syncDiff?.removed ?? [],
         envFile,
         deferEnv: runsRepoSync,
       });
@@ -1158,7 +1229,13 @@ export class LifecycleManager {
         };
       }
     } else {
-      injected = await this.uploadProvisionFilesOneByOne(sandboxId, { bootSecrets, claudeSettings });
+      injected = await this.uploadProvisionFilesOneByOne(sandboxId, {
+        bootSecrets,
+        claudeSettings,
+        mcpServersManifest,
+        extraFiles: syncDiff?.changed ?? [],
+        removedFiles: syncDiff?.removed ?? [],
+      });
       if (envFile) {
         placeEnvAfterSync = async () => {
           await this.boat.upload(sandboxId, envFile.from, envFile.to);
@@ -1248,6 +1325,9 @@ export class LifecycleManager {
       staged: StagedCredential[];
       bootSecrets: string;
       claudeSettings: string | null;
+      mcpServersManifest: string | null;
+      extraFiles: BundleFile[];
+      removedFiles: string[];
       envFile: { from: string; to: string } | null;
       /** Hold the `.env` in VM staging until `placeDeferredScript` (it must land after the repo sync). */
       deferEnv: boolean;
@@ -1275,6 +1355,9 @@ export class LifecycleManager {
     if (input.claudeSettings !== null) {
       files.push({ source: encode(input.claudeSettings), dest: "~/.claude/settings.json", mode: "600", forceMode: "600" });
     }
+    if (input.mcpServersManifest !== null) {
+      files.push({ source: encode(input.mcpServersManifest), dest: "~/.t3-sentinel/mcp-servers.json", mode: "600", forceMode: "600" });
+    }
     if (this.config.t3.settingsFile && existsSync(this.config.t3.settingsFile)) {
       files.push({ source: this.config.t3.settingsFile, dest: "~/.t3-sentinel/t3-settings.json" });
     }
@@ -1283,6 +1366,7 @@ export class LifecycleManager {
       const mode = file.mode ?? "600";
       files.push({ source: file.from, dest: file.to, mode, forceMode: mode });
     }
+    files.push(...input.extraFiles);
     const deferredFiles: BundleFile[] = [];
     if (input.envFile) {
       (input.deferEnv ? deferredFiles : files).push({ source: input.envFile.from, dest: input.envFile.to });
@@ -1316,7 +1400,9 @@ export class LifecycleManager {
       rmSync(localDir, { recursive: true, force: true });
     }
 
-    const out = await this.boat.execOk(sandboxId, bundle.placeScript, 120);
+    const removeScript = buildRemoveSyncedFilesScript(input.removedFiles);
+    const scriptToRun = removeScript ? `${bundle.placeScript}\n${removeScript}` : bundle.placeScript;
+    const out = await this.boat.execOk(sandboxId, scriptToRun, 120);
     const injected = new Set(credFiles.length > 0 ? input.staged.map((c) => c.instanceId) : []);
     if (parseFailedGroups(out).includes(SESSIONS_GROUP)) {
       // Never block a launch on a missing sign-in: the place script dropped every staged file
@@ -1329,7 +1415,13 @@ export class LifecycleManager {
   /** Providers without a file transfer (their `upload` goes through exec): one upload per file, as before. */
   private async uploadProvisionFilesOneByOne(
     sandboxId: string,
-    input: { bootSecrets: string; claudeSettings: string | null },
+    input: {
+      bootSecrets: string;
+      claudeSettings: string | null;
+      mcpServersManifest: string | null;
+      extraFiles: BundleFile[];
+      removedFiles: string[];
+    },
   ): Promise<Set<string>> {
     await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
     await this.boat.upload(sandboxId, PROVISION_SCRIPT, "~/.t3-sentinel/provision-base.sh");
@@ -1348,6 +1440,12 @@ export class LifecycleManager {
         await this.boat.upload(sandboxId, claudeSettingsPath, "~/.claude/settings.json");
         await this.boat.execOk(sandboxId, "chmod 600 ~/.claude/settings.json", 30);
       }
+
+      if (input.mcpServersManifest !== null) {
+        const mcpPath = join(tmpDir, "mcp-servers.json");
+        writeFileSync(mcpPath, input.mcpServersManifest, { mode: 0o600 });
+        await this.boat.upload(sandboxId, mcpPath, "~/.t3-sentinel/mcp-servers.json");
+      }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1362,6 +1460,16 @@ export class LifecycleManager {
       await this.boat.execOk(sandboxId, `mkdir -p ${remoteDir}`, 30);
       await this.boat.upload(sandboxId, file.from, file.to);
       await this.boat.execOk(sandboxId, `chmod ${file.mode ?? "600"} ${file.to}`, 30);
+    }
+    for (const file of input.extraFiles) {
+      if (typeof file.source !== "string" || !existsSync(file.source)) continue;
+      const remoteDir = file.dest.includes("/") ? file.dest.slice(0, file.dest.lastIndexOf("/")) : ".";
+      await this.boat.execOk(sandboxId, `mkdir -p ${remoteDir}`, 30);
+      await this.boat.upload(sandboxId, file.source, file.dest);
+      if (file.mode) await this.boat.execOk(sandboxId, `chmod ${file.mode} ${file.dest}`, 30);
+    }
+    if (input.removedFiles.length > 0) {
+      await this.boat.execOk(sandboxId, buildRemoveSyncedFilesScript(input.removedFiles), 30);
     }
     // Stored sign-ins are never staged here: these providers have no `download`
     return new Set<string>();
@@ -1403,6 +1511,7 @@ export class LifecycleManager {
     injectProviderSessions = false,
     installProviderRuntimes = false,
     beforeBoot?: Promise<unknown>,
+    mcpToken: string | null = null,
   ): Promise<void> {
     const slot = this.state.getSlot(slotName)!;
     const parsed = await this.provisionStandaloneVm({
@@ -1414,6 +1523,7 @@ export class LifecycleManager {
       project,
       watchdogSecret,
       llmToken,
+      mcpToken,
       mintToken,
       injectProviderSessions,
       installProviderRuntimes,
@@ -1495,7 +1605,7 @@ async function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined
 export function defaultPreviewAllowedHosts(config: SentinelConfig): string | null {
   if (config.hub?.preview?.mode !== "desktop-proxy") return null;
   const provider = config.provider;
-  if (!provider || provider.type === "boat") return ".on.boat.dev";
+  if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
   if (provider.type === "celesto") return ".celesto.ai";
   if (provider.type === "sandbox-sdk") {
     const known: Record<string, string> = {

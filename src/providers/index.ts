@@ -1,9 +1,12 @@
+import type { BoatOAuthManager } from "../boat-oauth.ts";
 import type { SentinelConfig } from "../config.ts";
+import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
 import { CelestoProvider } from "./celesto.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
 
+export { BoatApiProvider, type BoatApiProviderOptions } from "./boat-api.ts";
 export { BoatProvider } from "./boat.ts";
 export { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider, type CelestoProviderOptions } from "./celesto.ts";
 export { SandboxSdkProvider, type ExternalSdkProviderLike, type SandboxSdkProviderConfig } from "./sandbox-sdk.ts";
@@ -25,11 +28,23 @@ export {
  * Instantiate the configured sandbox backend from `sentinel.yaml`.
  * Defaults to native `BoatProvider` when `provider` is omitted (100% backwards-compatible).
  */
-export function createSandboxProvider(config: SentinelConfig): SandboxProvider {
+export function createSandboxProvider(
+  config: SentinelConfig,
+  opts: { boatOAuth?: BoatOAuthManager } = {},
+): SandboxProvider {
   const prov = config.provider;
   if (!prov || prov.type === "boat") {
     return new BoatProvider({
       bin: config.boat.bin,
+      hostVisibility: config.boat.hostVisibility,
+    });
+  }
+  if (prov.type === "boat-api") {
+    return new BoatApiProvider({
+      apiKey: prov.apiKey,
+      oauth: opts.boatOAuth,
+      baseUrl: prov.baseUrl,
+      org: prov.org,
       hostVisibility: config.boat.hostVisibility,
     });
   }

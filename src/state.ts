@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
 import type { ProjectConfig, SentinelConfig } from "./config.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
+import type { SyncedFilesManifest } from "./sync-dirs.ts";
 
 export type SlotPhase = "empty" | "provisioning" | "running" | "waking" | "sleeping" | "destroying";
 
@@ -22,6 +23,8 @@ export interface SlotRecord {
   watchdogSecret: string | null;
   /** Per-sandbox ephemeral token for sentinel's LLM proxy (active ONLY while phase === "running"). */
   llmToken: string | null;
+  /** Per-sandbox ephemeral token for sentinel's upstream MCP proxy (active ONLY while phase === "running"). */
+  mcpToken?: string | null;
   project: string | null;
   snapshot: string | null;
   size: string;
@@ -51,6 +54,8 @@ export interface BakeRecord {
   snapshot: string;
   t3Version: string;
   bakedAt: string;
+  /** Content-hash manifest of `boat.syncDirs` baked into this snapshot (enables delta-only boot uploads). */
+  syncManifest?: SyncedFilesManifest;
 }
 
 export interface HubSandboxRecord {
@@ -65,6 +70,7 @@ export interface HubSandboxRecord {
   upstreamToken: string;
   watchdogSecret: string;
   llmToken: string | null;
+  mcpToken?: string | null;
   klavAgentName: string | null;
   threadIds: string[];
   worktreePaths: string[];
@@ -288,6 +294,7 @@ export class StateStore {
         sandboxId: prev?.sandboxId ?? null,
         watchdogSecret: prev?.watchdogSecret ?? null,
         llmToken: prev?.llmToken ?? null,
+        mcpToken: prev?.mcpToken ?? null,
         project: prev?.project ?? null,
         snapshot: prev?.snapshot ?? null,
         size: s.size ?? prev?.size ?? config.boat.defaultSize,

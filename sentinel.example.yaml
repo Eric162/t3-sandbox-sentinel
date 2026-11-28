@@ -26,6 +26,12 @@ hub:
   # Max parked (settled) VMs kept stopped in Boat (default 8; 0 = unlimited). Oldest parked VMs
   # retire to read-only (deleting their Boat snapshot) when exceeded so you stay under Boat's snapshot cap.
   maxParkedSandboxes: 8
+  # Automatically archive unpinned idle-sleeping chats after N hours asleep (default 0 = disabled).
+  # Pinned chats and running chats are never auto-archived.
+  # autoArchiveAfterHours: 24
+  # When true and launching a new chat hits hub.maxSandboxes, automatically archive the oldest
+  # unpinned sleeping chat instead of failing with "Hub sandbox limit reached" (default false).
+  # autoArchiveOnLimit: true
   # Fast Native Desktop Preview Gateway (60-120 FPS in T3 Desktop Electron <webview>, 0 disk on Sentinel)
   # preview:
   #   mode: desktop-proxy        # "desktop-proxy" (recommended for Desktop) or "server" (default JPEG stream)
@@ -41,7 +47,16 @@ hub:
   #   coalesceInput: true
 
 # Optional: Modular sandbox backend (defaults to native Boat CLI when omitted).
-# Swap to any `@opencoredev/sandbox-sdk` provider (daytona, e2b, docker, vercel, upstash,
+# Recommended for zero-CLI deploys & multi-user security: "Sign in with Boat" (OAuth 2 + PKCE)
+# against Boat's REST API (`https://boat.dev/api/v1`). Create an app with:
+#   boat app create "T3 Sentinel" --redirect-uri https://boat-ctrl.example.com/auth/boat/callback
+# provider:
+#   type: boat-api
+#   clientId: ${BOAT_OAUTH_CLIENT_ID}
+#   clientSecret: ${BOAT_OAUTH_CLIENT_SECRET}   # optional for PKCE-only apps
+#   # org: team_...                             # optional default org (or pick from the dashboard)
+#
+# Or swap to any `@opencoredev/sandbox-sdk` provider (daytona, e2b, docker, vercel, upstash,
 # railway, freestyle, boxd, superserve, sandboxer, tenki) after `bun add @opencoredev/sandbox-sdk`:
 # provider:
 #   type: sandbox-sdk
@@ -61,7 +76,14 @@ hub:
 
 # Optional: Origin-side link security hardening (in addition to Cloudflare Zero Trust edge policies).
 # Verifies `Cf-Access-Jwt-Assertion` (RS256 JWKS) on `controlHost` (exempts `/internal/watchdog`, `/health`, and loopback CLI).
+# Built-in Better Auth + SQLite dashboard login (`<stateDir>/auth.sqlite`) is enabled by default with a
+# single-owner lock (first user to sign in / sign up becomes the sole owner unless `allowedEmails` is set).
 # security:
+#   dashboardAuth:
+#     enabled: true
+#     # allowedEmails:
+#     #   - you@example.com
+#     # allowSignUp: false
 #   cloudflareAccess:
 #     teamDomain: your-team.cloudflareaccess.com
 #     aud: ${CF_ACCESS_AUD}
@@ -148,6 +170,23 @@ boat:
   #   - from: /opt/t3-boat-sentinel/extra-config.json
   #     to: ~/.config/my-tool/config.json
   #     mode: "600"
+  # Optional content-hashed directories synced into base-t3 (e.g. your local agent skills).
+  # If the SHA-256 hash matches the snapshot, new chat VMs upload 0 bytes; if a skill changed,
+  # only the modified/added/deleted delta is sent in the boot bundle without waiting for a rebake!
+  # syncDirs:
+  #   - from: ~/.claude/skills
+  #     to: ~/.claude/skills
+
+# Optional: Zero-trust per-sandbox upstream MCP proxy (Composio Connect / Klav / any Streamable HTTP MCP).
+# Every chat VM gets an ephemeral `t3mcp_...` token (revoked on sleep/destroy) and auto-registers these
+# servers in Claude Code, Codex, and OpenCode — real Composio / SaaS API keys never enter a Boat VM!
+# mcpProxy:
+#   host: boat-mcp.example.com
+#   servers:
+#     composio:
+#       url: https://connect.composio.dev/mcp
+#       headers:
+#         x-consumer-api-key: ${COMPOSIO_API_KEY}
 
 # Optional: Zero-trust per-sandbox LLM API proxy (e.g. forwarding to a private LAN/Tailscale CLIProxy).
 # Boat VMs NEVER join your LAN/Tailnet for LLM calls and NEVER see `upstreamApiKey` — each running VM

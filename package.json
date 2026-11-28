@@ -11,6 +11,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "better-auth": "^1.7.29",
     "yaml": "^2.7.0"
   },
   "devDependencies": {

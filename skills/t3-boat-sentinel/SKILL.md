@@ -46,11 +46,17 @@ Long operations (`sentinel_add_project` with `bake: true`, `sentinel_bake`, `sen
 ```bash
 bun run sentinel status
 bun run sentinel pair hub
+bun run sentinel boat-login     # prints Sign in with Boat OAuth 2 + PKCE link (when provider.type: boat-api)
 bun run sentinel bake base
 bun run sentinel bake <project>
 bun run sentinel reset hub:<sandboxId>
 bun run sentinel revoke hub
 ```
 
-### 5. Turn on Devin and Antigravity
+### 5. Sign in with Boat, Skills Sync & MCP Proxy
+- **Sign in with Boat (`provider.type: boat-api`):** Dashboard login (`https://<controlHost>/`) uses **Better Auth + SQLite** (`<stateDir>/auth.sqlite`) with a single-owner lock. Clicking **Sign in with Boat** authenticates the dashboard session AND connects `BoatApiProvider` (OAuth 2 + PKCE, rotating refresh tokens, `sandbox.delete-own`) in 1 click.
+- **Content-hashed skills (`boat.syncDirs`):** Skills baked into `base-t3` upload 0 bytes at chat boot when unchanged; local edits upload only the delta automatically.
+- **Zero-trust MCP proxy (`mcpProxy`):** Remote Streamable HTTP MCPs (e.g. Composio Connect `https://connect.composio.dev/mcp`) are proxied through Sentinel with per-VM ephemeral tokens and auto-registered into Claude Code, Codex, and OpenCode.
+
+### 6. Turn on Devin and Antigravity
 Follow "Devin and Antigravity" in the repo's `README.md` and start the settings file from `t3-settings.example.json`. After changing `t3.settingsFile`, `t3.prepareAcpAgents` or `t3.installProviders`, bake `base` first and then every project (`sentinel_bake`), or chats show the providers as "Not found". Provider sign-in needs a running chat VM. `bun run sentinel forget-session antigravity` deletes the stored Antigravity sign-in.

@@ -149,6 +149,8 @@ export interface HubMcpBridge {
     threadId: string,
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
   ) => Promise<HubSandboxRecord>;
+  /** Checks Hub sandbox capacity (and auto-archives oldest unpinned sleeping VMs when `hub.autoArchiveOnLimit` is true). */
+  ensureCapacity?: () => Promise<string | null>;
   bindThreadToSandbox: (threadId: string, sandboxId: string) => void;
   bindWorktreeToSandbox: (worktreePath: string, sandboxId: string) => void;
   notifyProjectAdded: (projectKey: string) => void;
@@ -2196,14 +2198,21 @@ export class HubMcpHandler {
       throw new HubMcpToolError("project_not_found", `Project "${projectId}" was not found in Sentinel Hub.`);
     }
 
-    // 4. Validate capacity up front before returning
-    const maxSandboxes = this.config.hub?.maxSandboxes ?? 10;
-    const activeCount = this.state.listHubSandboxes().filter(countsTowardHubLimit).length + this.countBootingLaunches();
-    if (activeCount >= maxSandboxes) {
-      throw new HubMcpToolError(
-        "capacity_exceeded",
-        `Hub sandbox limit reached (${activeCount}/${maxSandboxes}). Settle or archive an existing thread first.`,
-      );
+    // 4. Validate capacity up front before returning (auto-archiving oldest sleeping VM if configured)
+    if (this.bridge.ensureCapacity) {
+      const limitErr = await this.bridge.ensureCapacity();
+      if (limitErr) {
+        throw new HubMcpToolError("capacity_exceeded", limitErr);
+      }
+    } else {
+      const maxSandboxes = this.config.hub?.maxSandboxes ?? 10;
+      const activeCount = this.state.listHubSandboxes().filter(countsTowardHubLimit).length + this.countBootingLaunches();
+      if (activeCount >= maxSandboxes) {
+        throw new HubMcpToolError(
+          "capacity_exceeded",
+          `Hub sandbox limit reached (${activeCount}/${maxSandboxes}). Settle or archive an existing thread first.`,
+        );
+      }
     }
 
     // 5. Create thread record immediately and kick off async VM boot (< 50ms return!)

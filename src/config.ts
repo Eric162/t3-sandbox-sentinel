@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import YAML from "yaml";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
+import type { SyncDirConfig } from "./sync-dirs.ts";
 
 /** Default hours to keep a parked (settled) VM stopped in Boat before retiring it to read-only (2 days). */
 export const DEFAULT_PARKED_TTL_HOURS = 48;
@@ -160,6 +162,20 @@ export interface LlmProxyConfig {
   upstreamApiKey: string;
 }
 
+export interface UpstreamMcpServerConfig {
+  /** Streamable HTTP MCP server URL (e.g. "https://connect.composio.dev/mcp"). */
+  url: string;
+  /** Secret headers injected by Sentinel on every forwarded request (never sent to VMs). */
+  headers?: Record<string, string>;
+}
+
+export interface McpProxyConfig {
+  /** Hostname exposed via Cloudflare Tunnel wildcard (e.g. "boat-mcp.example.com"). */
+  host: string;
+  /** Named upstream MCP servers (e.g. `composio`, `linear`, `klav`), routed at `https://<host>/<name>`. */
+  servers: Record<string, UpstreamMcpServerConfig>;
+}
+
 export interface HubPreviewConfig {
   /** "desktop-proxy": native Electron <webview> via lazy port gateway. "server": VM JPEG stream (default when omitted for backwards compatibility). */
   mode: "desktop-proxy" | "server";
@@ -192,12 +208,40 @@ export interface HubConfig {
   maxSandboxes: number;
   /** Maximum parked (settled) VMs kept stopped in Boat (default 8; 0 disables the count cap). Oldest parked VMs retire to read-only when exceeded. */
   maxParkedSandboxes?: number;
+  /**
+   * Automatically archive (destroy Boat VM + remove from sidebar) unpinned Hub sandboxes that have
+   * been idle-sleeping for at least this many hours (`0` disables, default `0`).
+   */
+  autoArchiveAfterHours?: number;
+  /**
+   * When `true` and launching a new chat (or waking a parked chat) hits `hub.maxSandboxes`,
+   * automatically archive the oldest unpinned sleeping sandbox(es) to free a slot instead of failing.
+   */
+  autoArchiveOnLimit?: boolean;
   /** Optional preview routing and server-browser stream tuning. */
   preview?: HubPreviewConfig;
 }
 
 export type SandboxProviderConfig =
   | { type: "boat" }
+  | {
+      /** Zero-CLI Boat REST API provider (`https://boat.dev/api/v1`) with Sign in with Boat OAuth 2 + PKCE or API key. */
+      type: "boat-api";
+      /** Boat OAuth App client ID (`boatapp_...`) for "Sign in with Boat" (falls back to `BOAT_OAUTH_CLIENT_ID`). */
+      clientId?: string;
+      /** Boat OAuth App client secret (optional for PKCE-only apps; falls back to `BOAT_OAUTH_CLIENT_SECRET`). */
+      clientSecret?: string;
+      /** OAuth callback URL (default `https://<controlHost>/auth/boat/callback`). */
+      redirectUri?: string;
+      /** Optional custom OAuth scopes (defaults to Sentinel's minimum-privilege scope set). */
+      scopes?: string[];
+      /** Optional static scoped Boat API key (`boat_...`, falls back to `BOAT_API_KEY`). */
+      apiKey?: string;
+      /** Optional default Boat organization id/slug (`X-Boat-Org`). */
+      org?: string;
+      baseUrl?: string;
+      oauthBaseUrl?: string;
+    }
   | {
       type: "sandbox-sdk";
       /** Adapter name in `@opencoredev/sandbox-sdk/<adapter>` (e.g. daytona, e2b, docker, vercel, upstash, railway, freestyle, boxd). */
@@ -229,9 +273,24 @@ export interface CloudflareAccessConfig {
   allowedEmails?: string[];
 }
 
+export interface DashboardAuthConfig {
+  /** Enable built-in Better Auth + SQLite login for the Sentinel dashboard (default true). */
+  enabled?: boolean;
+  /** Optional explicit Better Auth signing secret (defaults to a key derived from `controlSecret`). */
+  secret?: string;
+  /** Optional email allow-list for dashboard accounts (otherwise first registered user becomes the sole owner). */
+  allowedEmails?: string[];
+  /** Allow multiple users to sign up on the dashboard (default false: single-owner lock). */
+  allowSignUp?: boolean;
+  /** Optional public base URL for Better Auth callbacks (default `https://<controlHost>`). */
+  baseUrl?: string;
+}
+
 export interface SecurityConfig {
   /** Optional cryptographic Cloudflare Access JWT verification on `controlHost` (except `/internal/watchdog` and `/health`). */
   cloudflareAccess?: CloudflareAccessConfig;
+  /** Built-in Better Auth + SQLite session auth for the Control Plane dashboard (Sign in with Boat + Email/Password). */
+  dashboardAuth?: DashboardAuthConfig;
   /** Disable built-in auth failure rate limiting (default false). */
   disableRateLimit?: boolean;
 }
@@ -302,11 +361,18 @@ export interface SentinelConfig {
     sandboxPrefix: string;
     /** Optional files on sentinel uploaded into every spawned VM (never frozen into golden snapshots). */
     injectFiles: InjectFileConfig[];
+    /**
+     * Content-hashed directories synced from sentinel host (e.g. `~/.claude/skills` -> `~/.claude/skills`).
+     * Baked into `baseSnapshot` with a SHA-256 manifest; new VMs upload ONLY changed/added files (0 bytes when unchanged).
+     */
+    syncDirs?: SyncDirConfig[];
     /** Global default automatic VM upsizing; undefined/false disables it unless a project overrides it. */
     autoUpsize?: AutoUpsizeConfig | false;
   };
   klav?: KlavGlobalConfig;
   llmProxy?: LlmProxyConfig;
+  /** Optional zero-trust per-sandbox upstream MCP proxy (Composio / Klav / any Streamable HTTP MCP). */
+  mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
@@ -389,9 +455,15 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     sandboxPrefix: parsed.boat?.sandboxPrefix ?? "t3s-",
     injectFiles: Array.isArray(parsed.boat?.injectFiles)
       ? parsed.boat.injectFiles.map((f) => ({
-          from: resolve(requireString(f.from, "boat.injectFiles[].from")),
+          from: resolve(expandLocalHome(requireString(f.from, "boat.injectFiles[].from"))),
           to: requireString(f.to, "boat.injectFiles[].to"),
           mode: f.mode ?? "600",
+        }))
+      : [],
+    syncDirs: Array.isArray(parsed.boat?.syncDirs)
+      ? parsed.boat.syncDirs.map((d) => ({
+          from: resolve(expandLocalHome(requireString(d.from, "boat.syncDirs[].from"))),
+          to: requireString(d.to, "boat.syncDirs[].to"),
         }))
       : [],
     ...(parsed.boat?.autoUpsize !== undefined ? { autoUpsize: parsed.boat.autoUpsize } : {}),
@@ -446,6 +518,29 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     };
   }
 
+  let mcpProxy: McpProxyConfig | undefined;
+  if (parsed.mcpProxy) {
+    const rawServers = parsed.mcpProxy.servers ?? {};
+    const servers: Record<string, UpstreamMcpServerConfig> = {};
+    for (const [name, srv] of Object.entries(rawServers)) {
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(name)) {
+        throw new Error(`Invalid mcpProxy server name "${name}"`);
+      }
+      const url = requireString(srv?.url, `mcpProxy.servers.${name}.url`);
+      const headers: Record<string, string> = {};
+      if (srv?.headers && typeof srv.headers === "object") {
+        for (const [hk, hv] of Object.entries(srv.headers)) {
+          headers[hk] = requireSecret(hv, `mcpProxy.servers.${name}.headers.${hk}`);
+        }
+      }
+      servers[name] = { url, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
+    }
+    mcpProxy = {
+      host: requireString(parsed.mcpProxy.host, "mcpProxy.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
+      servers,
+    };
+  }
+
   let hub: HubConfig | undefined;
   if (parsed.hub) {
     let preview: HubPreviewConfig | undefined;
@@ -486,6 +581,15 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         ...(raw.projectAgentTabs !== undefined ? { projectAgentTabs: raw.projectAgentTabs } : {}),
       };
     }
+    const rawAutoArchiveHours: unknown = parsed.hub.autoArchiveAfterHours;
+    let autoArchiveAfterHours = 0;
+    if (rawAutoArchiveHours !== undefined && rawAutoArchiveHours !== null && rawAutoArchiveHours !== "") {
+      const n = Number(rawAutoArchiveHours);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error(`Invalid hub.autoArchiveAfterHours: expected a non-negative number, got ${JSON.stringify(rawAutoArchiveHours)}`);
+      }
+      autoArchiveAfterHours = n;
+    }
     hub = {
       host: requireString(parsed.hub.host, "hub.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
@@ -495,6 +599,8 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         "hub.maxParkedSandboxes",
         DEFAULT_MAX_PARKED_SANDBOXES,
       ),
+      ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
+      ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
       ...(preview ? { preview } : {}),
     };
   }
@@ -528,6 +634,27 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
         ...(sizeMap ? { sizeMap } : {}),
       };
+    } else if (parsed.provider.type === "boat-api") {
+      const raw = parsed.provider as Record<string, unknown>;
+      const optEnv = (field: unknown, envKey: string): string | undefined => {
+        const s = typeof field === "string" ? field.trim() : "";
+        const val = s && !/^\$\{[A-Z0-9_]+\}$/.test(s) ? s : (process.env[envKey] ?? "").trim();
+        return val || undefined;
+      };
+      const clientId = optEnv(raw.clientId, "BOAT_OAUTH_CLIENT_ID");
+      const clientSecret = optEnv(raw.clientSecret, "BOAT_OAUTH_CLIENT_SECRET");
+      const apiKey = optEnv(raw.apiKey, "BOAT_API_KEY");
+      provider = {
+        type: "boat-api",
+        ...(clientId ? { clientId } : {}),
+        ...(clientSecret ? { clientSecret } : {}),
+        ...(typeof raw.redirectUri === "string" && raw.redirectUri.trim() ? { redirectUri: raw.redirectUri.trim() } : {}),
+        ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.map(String) } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        ...(typeof raw.org === "string" && raw.org.trim() ? { org: raw.org.trim() } : {}),
+        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+        ...(typeof raw.oauthBaseUrl === "string" && raw.oauthBaseUrl.trim() ? { oauthBaseUrl: raw.oauthBaseUrl.trim() } : {}),
+      };
     } else {
       provider = { type: "boat" };
     }
@@ -536,6 +663,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   let security: SecurityConfig | undefined;
   if (parsed.security) {
     const cfa = parsed.security.cloudflareAccess;
+    const da = parsed.security.dashboardAuth;
     security = {
       disableRateLimit: parsed.security.disableRateLimit === true,
       ...(cfa
@@ -546,6 +674,17 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
                 .replace(/\/+$/, ""),
               aud: requireString(cfa.aud, "security.cloudflareAccess.aud"),
               ...(Array.isArray(cfa.allowedEmails) ? { allowedEmails: cfa.allowedEmails.map(String) } : {}),
+            },
+          }
+        : {}),
+      ...(da
+        ? {
+            dashboardAuth: {
+              ...(typeof da.enabled === "boolean" ? { enabled: da.enabled } : {}),
+              ...(typeof da.secret === "string" && da.secret.trim() ? { secret: requireSecret(da.secret, "security.dashboardAuth.secret") } : {}),
+              ...(Array.isArray(da.allowedEmails) ? { allowedEmails: da.allowedEmails.map(String) } : {}),
+              ...(typeof da.allowSignUp === "boolean" ? { allowSignUp: da.allowSignUp } : {}),
+              ...(typeof da.baseUrl === "string" && da.baseUrl.trim() ? { baseUrl: da.baseUrl.trim().replace(/\/+$/, "") } : {}),
             },
           }
         : {}),
@@ -602,6 +741,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     boat,
     klav,
     llmProxy,
+    mcpProxy,
     hub,
     provider,
     security,
@@ -684,6 +824,12 @@ function optionalStreamQuality(val: unknown): number | undefined {
     throw new Error(`Config "hub.preview.streamQuality" must be an integer from 1 to 100 (0 uses the T3 default)`);
   }
   return n === 0 ? undefined : n;
+}
+
+function expandLocalHome(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) return `${homedir()}${p.slice(1)}`;
+  return p;
 }
 
 function requireString(val: unknown, name: string): string {

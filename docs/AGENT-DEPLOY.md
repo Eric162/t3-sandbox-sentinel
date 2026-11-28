@@ -43,7 +43,9 @@ cd /opt/t3-boat-sentinel
 bash scripts/install-lxc.sh   # or use `docker compose --profile tunnel up -d`
 bun run sentinel init         # creates sentinel.yaml (0600) with random controlSecret
 ```
-- If using Boat, have the user complete `boat onboard` once on the host.
+- **Connecting Boat (pick one):**
+  - **Recommended — Sign in with Boat (OAuth 2 + PKCE, zero CLI):** Create a Boat OAuth app (`boat app create "T3 Sentinel" --redirect-uri https://boat-ctrl.<domain>/api/auth/callback/boat`, or via `boat.dev/dashboard?tab=apps`; also add `https://boat-ctrl.<domain>/auth/boat/callback` if you want standalone reconnect). Set `provider: { type: boat-api, clientId: "${BOAT_OAUTH_CLIENT_ID}", clientSecret: "${BOAT_OAUTH_CLIENT_SECRET}" }` in `sentinel.yaml`. Open `https://boat-ctrl.<domain>/` and click **Sign in with Boat** — Better Auth + SQLite (`<stateDir>/auth.sqlite`) signs the owner into the dashboard with an `HttpOnly` session cookie AND connects `BoatApiProvider` in 1 click (or run `bun run sentinel boat-login` for a CLI URL). Lock down ownership with `security.dashboardAuth.allowedEmails: [<user-email>]` (by default, the first user becomes the sole owner).
+  - **Classic — Boat CLI on the host:** Leave `provider` omitted and have the user complete `boat onboard` once on the host.
 - If using `@opencoredev/sandbox-sdk`, run `bun add @opencoredev/sandbox-sdk` and set `provider: { type: sandbox-sdk, adapter: <name>, options: {} }` in `sentinel.yaml`.
 - If using Celesto, set `provider: { type: celesto }` and `CELESTO_API_KEY` in sentinel's environment, use a paid plan (`standard` or larger), and read the limits in [Celesto](../README.md#celesto) (no snapshots, uploads inside exec requests, public URLs, no sign-in persistence).
 - Recommended `sentinel.yaml` defaults:
@@ -52,6 +54,8 @@ bun run sentinel init         # creates sentinel.yaml (0600) with random control
   - `boat.hostVisibility: private` (enforces Boat's `_port_auth` cookie gate → external scanners get `403`)
   - `boat.defaultSize: large` (or `default` for lower cost)
   - `boat.deleteWhen: archived-or-settled`, `boat.archiveAction: delete`
+  - `boat.syncDirs`: optional `[{ from: "~/.claude/skills", to: "~/.claude/skills" }]` for SHA-256 delta-only skills sync (0 bytes uploaded at boot when unchanged).
+  - `mcpProxy`: optional zero-trust Streamable HTTP MCP proxy (e.g. `host: boat-mcp.<domain>`, `servers.composio: { url: "https://connect.composio.dev/mcp", headers: { "x-consumer-api-key": "${COMPOSIO_API_KEY}" } }`) — auto-registers in Claude Code, Codex, and OpenCode with per-VM ephemeral tokens.
   - `t3.version`: pin to match the user's T3 Desktop/Mobile version; `t3.channel`: `stable` or `nightly`.
   - Optional: `t3.prepareAcpAgents: [devin]`, `t3.installProviders: [antigravity]`.
   - Optional: `t3.persistProviderSessions: [antigravity]` keeps the user's Antigravity sign-in across chat VMs (stored 0600 under `<stateDir>/credentials/`, never in snapshots; `sentinel forget-session antigravity` removes it).

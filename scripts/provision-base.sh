@@ -627,7 +627,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/environment-id" "$userdata_dir/settings.json" "$userdata_dir/keybindings.json" \
       "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
-      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
+      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
       "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" \
       "$sentinel_dir/provider-sessions" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
@@ -859,6 +859,62 @@ node -e '
   if (fs.existsSync(tpl)) fs.unlinkSync(tpl);
 ' "$settings" "$sentinel_dir/t3-settings.json"
 [ "$before_settings" = "$(cat "$settings")" ] || restart_t3=1
+
+# Register zero-trust Sentinel MCP proxy servers (e.g. Composio / Klav / remote HTTP MCPs) in agent configs
+if [ -f "$sentinel_dir/mcp-servers.json" ]; then
+  node -e '
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    const manifestPath = process.argv[1];
+    const servers = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const home = os.homedir();
+    if (Array.isArray(servers) && servers.length > 0) {
+      // 1. Claude Code (~/.claude.json -> mcpServers)
+      const claudePath = path.join(home, ".claude.json");
+      let claude = {};
+      try { if (fs.existsSync(claudePath)) claude = JSON.parse(fs.readFileSync(claudePath, "utf8")); } catch {}
+      claude.mcpServers = { ...(claude.mcpServers || {}) };
+      for (const s of servers) {
+        claude.mcpServers[s.name] = { type: "http", url: s.url, headers: s.headers || {} };
+      }
+      fs.writeFileSync(claudePath, JSON.stringify(claude, null, 2), { mode: 0o600 });
+
+      // 2. OpenCode (~/.config/opencode/opencode.json -> mcp)
+      const ocDir = path.join(home, ".config", "opencode");
+      const ocPath = path.join(ocDir, "opencode.json");
+      let oc = {};
+      try { if (fs.existsSync(ocPath)) oc = JSON.parse(fs.readFileSync(ocPath, "utf8")); } catch {}
+      oc.mcp = { ...(oc.mcp || {}) };
+      for (const s of servers) {
+        oc.mcp[s.name] = { type: "remote", url: s.url, headers: s.headers || {}, enabled: true };
+      }
+      fs.mkdirSync(ocDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(ocPath, JSON.stringify(oc, null, 2), { mode: 0o600 });
+
+      // 3. Codex (~/.codex/config.toml -> managed block for Sentinel MCP proxy servers)
+      const codexDir = path.join(home, ".codex");
+      const codexPath = path.join(codexDir, "config.toml");
+      fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+      let toml = fs.existsSync(codexPath) ? fs.readFileSync(codexPath, "utf8") : "";
+      const begin = "# BEGIN t3-sentinel-mcp-proxy";
+      const end = "# END t3-sentinel-mcp-proxy";
+      const re = new RegExp(`\\n?${begin}[\\s\\S]*?${end}\\n?`, "g");
+      toml = toml.replace(re, "");
+      const esc = (v) => JSON.stringify(String(v));
+      const lines = [begin];
+      for (const s of servers) {
+        lines.push(`[mcp_servers.${esc(s.name)}]`);
+        lines.push(`url = ${esc(s.url)}`);
+        const hdrs = Object.entries(s.headers || {}).map(([k, v]) => `${esc(k)} = ${esc(v)}`).join(", ");
+        if (hdrs) lines.push(`http_headers = { ${hdrs} }`);
+      }
+      lines.push(end);
+      fs.writeFileSync(codexPath, (toml.trimEnd() ? toml.trimEnd() + "\n\n" : "") + lines.join("\n") + "\n", { mode: 0o600 });
+    }
+    fs.unlinkSync(manifestPath);
+  ' "$sentinel_dir/mcp-servers.json"
+fi
 
 # Install provider sign-ins staged by sentinel (fresh VMs only), then drop the staging copies
 staged_sessions="$sentinel_dir/provider-sessions"

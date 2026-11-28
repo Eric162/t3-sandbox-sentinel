@@ -1112,6 +1112,10 @@ export class HubServer {
   parkedTtlMs = DEFAULT_PARKED_TTL_MS;
   /** Max parked VMs kept stopped in Boat (0 = no count cap; configured via `hub.maxParkedSandboxes`). */
   maxParkedSandboxes = DEFAULT_MAX_PARKED_SANDBOXES;
+  /** Auto-archive unpinned idle-sleeping sandboxes after this many ms (0 = disabled; `hub.autoArchiveAfterHours`). */
+  autoArchiveAfterMs = 0;
+  /** When true, auto-archive oldest unpinned sleeping sandbox(es) when hitting `hub.maxSandboxes` (`hub.autoArchiveOnLimit`). */
+  autoArchiveOnLimit = false;
   /** After a parked VM wakes, `all-archived` does not park it again for this long (its watchdog's stale grace). */
   unparkHoldMs = 120_000;
   /** Parks that found a chat with no cached history; the park is retried this many times before going ahead. */
@@ -1260,6 +1264,8 @@ export class HubServer {
     }
     this.parkedTtlMs = (config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS) * HOUR_MS;
     this.maxParkedSandboxes = config.hub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES;
+    this.autoArchiveAfterMs = (config.hub?.autoArchiveAfterHours ?? 0) * HOUR_MS;
+    this.autoArchiveOnLimit = config.hub?.autoArchiveOnLimit === true;
     const previewCfg = config.hub?.preview;
     if (previewCfg?.mode === "desktop-proxy") {
       this.portGateway = new HubPortGateway({
@@ -1330,6 +1336,7 @@ export class HubServer {
         },
         spawnSandboxForThread: (projectKey, threadId, onProgress) =>
           this.spawnSandboxForThread(projectKey, threadId, onProgress),
+        ensureCapacity: () => this.ensureHubCapacityForLaunch(),
         bindThreadToSandbox: (threadId, sandboxId) => this.bindThreadToSandbox(threadId, sandboxId),
         bindWorktreeToSandbox: (worktreePath, sandboxId) => this.bindWorktreeToSandbox(worktreePath, sandboxId),
         notifyProjectAdded: (projectKey) => this.notifyProjectAdded(projectKey),
@@ -1370,10 +1377,13 @@ export class HubServer {
     }
   }
 
-  /** Turns parked VMs past `parkedTtlMs` into read-only chats; runs with the reaper's period. */
+  /** Turns parked VMs past `parkedTtlMs` into read-only chats and auto-archives old idle sandboxes; runs with the reaper's period. */
   startBackgroundLoops(): void {
     if (this.parkedSweepTimer || !this.config.hub) return;
-    const tick = () => void this.expireParkedSandboxes().catch((e) => console.error("[hub] parked sweep failed:", e));
+    const tick = () => {
+      void this.expireParkedSandboxes().catch((e) => console.error("[hub] parked sweep failed:", e));
+      void this.autoArchiveSleepingSandboxes().catch((e) => console.error("[hub] idle auto-archive sweep failed:", e));
+    };
     this.parkedSweepTimer = setInterval(tick, Math.max(60, this.config.boat.reaperIntervalSecs) * 1000);
     (this.parkedSweepTimer as { unref?: () => void }).unref?.();
     setTimeout(tick, 15_000).unref?.();
@@ -2988,7 +2998,7 @@ export class HubServer {
         const input = placeholderInputFrom("launch", payload, threadId, hubProjectId);
         // Without the fields a placeholder needs, keep the awaited launch below
         if (input) {
-          const limit = this.capacityError();
+          const limit = await this.ensureHubCapacityForLaunch();
           if (limit) {
             this.sendTypedFailure(ws, reqId, "orchestration.launchThread", payload, limit);
             return;
@@ -3064,7 +3074,7 @@ export class HubServer {
           ? null
           : placeholderInputFrom("create", payload, threadId, hubProjectId);
         if (input) {
-          const limit = this.capacityError();
+          const limit = await this.ensureHubCapacityForLaunch();
           if (limit) {
             this.sendTypedFailure(ws, reqId, "orchestration.dispatchCommand", payload, limit);
             return;
@@ -3263,6 +3273,76 @@ export class HubServer {
     const max = this.config.hub?.maxSandboxes ?? 10;
     const active = this.activeSandboxCount();
     return active >= max ? `Hub sandbox limit reached (${active}/${max}). Settle or archive an existing chat first.` : null;
+  }
+
+  /** True when any open top-level thread on this sandbox is pinned in T3. */
+  private isPinnedSandbox(sb: HubSandboxRecord): boolean {
+    for (const tid of this.openTopLevelThreads(sb)) {
+      if (this.threadShells.get(tid)?.pinnedAt != null) return true;
+    }
+    return false;
+  }
+
+  /** Idle-sleeping (not parked, not pinned, not waking/destroying) sandboxes ordered oldest first. */
+  private archivableSleepingSandboxes(excludeSandboxId?: string): HubSandboxRecord[] {
+    const ageKey = (sb: HubSandboxRecord): number => {
+      const t = Date.parse(sb.sleepingSince ?? sb.lastActiveAt ?? sb.createdAt);
+      return Number.isFinite(t) ? t : 0;
+    };
+    return this.state
+      .listHubSandboxes()
+      .filter(
+        (sb) =>
+          sb.sandboxId !== excludeSandboxId &&
+          sb.phase === "sleeping" &&
+          !sb.parkedAt &&
+          !this.inFlightWakes.has(sb.sandboxId) &&
+          !this.inFlightSleeps.has(sb.sandboxId) &&
+          !this.destroyingSandboxes.has(sb.sandboxId) &&
+          !this.isPinnedSandbox(sb),
+      )
+      .sort((a, b) => {
+        const diff = ageKey(a) - ageKey(b);
+        return diff !== 0 ? diff : a.sandboxId.localeCompare(b.sandboxId);
+      });
+  }
+
+  /**
+   * Auto-archives unpinned idle-sleeping sandboxes that have been asleep for `autoArchiveAfterMs`
+   * (configured via `hub.autoArchiveAfterHours`). Returns how many sandboxes were archived.
+   */
+  async autoArchiveSleepingSandboxes(now = Date.now()): Promise<number> {
+    if (!Number.isFinite(this.autoArchiveAfterMs) || this.autoArchiveAfterMs <= 0) return 0;
+    let archived = 0;
+    for (const sb of this.archivableSleepingSandboxes()) {
+      const stoppedAt = Date.parse(sb.sleepingSince ?? sb.lastActiveAt ?? sb.createdAt);
+      if (!Number.isFinite(stoppedAt) || now - stoppedAt < this.autoArchiveAfterMs) continue;
+      const ageHrs = Math.round(((now - stoppedAt) / HOUR_MS) * 10) / 10;
+      console.log(`[hub] auto-archiving idle sandbox ${sb.sandboxId} (${sb.project}) after ${ageHrs}h asleep`);
+      await this.destroyHubSandbox(sb.sandboxId, "auto-archived-idle", { pull: false });
+      archived++;
+    }
+    return archived;
+  }
+
+  /**
+   * Checks Hub sandbox capacity; when `hub.autoArchiveOnLimit` is enabled and the Hub is full,
+   * automatically archives the oldest unpinned sleeping sandbox(es) to make room instead of failing.
+   */
+  async ensureHubCapacityForLaunch(excludeSandboxId?: string): Promise<string | null> {
+    const initialErr = this.capacityError();
+    if (!initialErr || !this.autoArchiveOnLimit) return initialErr;
+    const max = this.config.hub?.maxSandboxes ?? 10;
+    while (this.capacityError() !== null) {
+      const oldest = this.archivableSleepingSandboxes(excludeSandboxId)[0];
+      if (!oldest) break;
+      const active = this.activeSandboxCount();
+      console.log(
+        `[hub] hub at capacity (${active}/${max}); auto-archiving oldest sleeping sandbox ${oldest.sandboxId} (${oldest.project}) to make room`,
+      );
+      await this.destroyHubSandbox(oldest.sandboxId, "auto-archived-for-capacity", { pull: false });
+    }
+    return this.capacityError();
   }
 
   /** Boots the chat's VM, creates the thread there, then hands the client's streams over to it. */
@@ -5362,12 +5442,9 @@ export class HubServer {
     const allProjects = this.state.getAllProjects(this.config);
     const project = allProjects[projectKey];
     if (!project) throw new Error(`Unknown project "${projectKey}"`);
-    const maxSandboxes = this.config.hub?.maxSandboxes ?? 10;
-    const activeCount = this.state
-      .listHubSandboxes()
-      .filter((s) => countsTowardHubLimit(s) || (s.phase === "sleeping" && this.inFlightWakes.has(s.sandboxId))).length;
-    if (activeCount >= maxSandboxes) {
-      throw new Error(`Hub sandbox limit reached (${activeCount}/${maxSandboxes}). Settle or archive an existing chat first.`);
+    const limitErr = await this.ensureHubCapacityForLaunch();
+    if (limitErr) {
+      throw new Error(limitErr);
     }
 
     // Per-phase boot times, logged when the VM is ready or fails
@@ -5428,6 +5505,7 @@ export class HubServer {
     const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
     const watchdogSecret = randomToken(32);
     const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+    const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
 
     let sandboxId: string | null = null;
     let klavAgentName: string | null = null;
@@ -5584,6 +5662,7 @@ export class HubServer {
         project: effectiveProject,
         watchdogSecret,
         llmToken,
+        mcpToken,
         mintToken: true,
         injectProviderSessions: true,
         installProviderRuntimes: !supportsSnapshots,
@@ -5640,6 +5719,7 @@ export class HubServer {
         upstreamToken: provisioned.upstreamToken,
         watchdogSecret,
         llmToken,
+        mcpToken,
         klavAgentName,
         threadIds: [threadId],
         worktreePaths: [],
@@ -5760,6 +5840,9 @@ export class HubServer {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) throw new Error(`Unknown hub sandbox "${sandboxId}"`);
     if (sb.phase === "running") return sb;
+    if (sb.parkedAt && this.autoArchiveOnLimit) {
+      await this.ensureHubCapacityForLaunch(sandboxId);
+    }
     const refusal = this.wakeRefusal(sb);
     if (refusal) throw refusal;
 
@@ -5888,10 +5971,11 @@ export class HubServer {
       }
 
       const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+      const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
-      if (llmToken || resolvedAutoUpsize) {
+      if (llmToken || mcpToken || resolvedAutoUpsize) {
         step = "provision-vm";
-        // Re-inject fresh ephemeral llmToken and refresh watchdog.json (autoUpsize is omitted at target size)
+        // Re-inject fresh ephemeral tokens and refresh watchdog.json (autoUpsize is omitted at target size)
         await this.lifecycle.provisionStandaloneVm({
           sandboxId,
           watchdogSlotKey: `hub:${sandboxId}`,
@@ -5901,6 +5985,7 @@ export class HubServer {
           project,
           watchdogSecret: sb.watchdogSecret,
           llmToken,
+          mcpToken,
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
         });
@@ -5915,6 +6000,7 @@ export class HubServer {
         s.upstreamUrl = endpoint.url;
         s.upstreamHeaders = endpoint.headers ?? null;
         s.llmToken = llmToken;
+        s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
         s.phase = "running";
         s.lastActiveAt = now;
@@ -6005,6 +6091,7 @@ export class HubServer {
     const updated = this.state.updateHubSandbox(sandboxId, (s) => {
       s.phase = "sleeping";
       s.llmToken = null;
+      s.mcpToken = null;
       if (klavProxy || s.klavAgentName === ctx.newKlavSandbox) s.klavAgentName = null;
       s.sleepingSince = s.sleepingSince ?? failure.at;
       s.wakeFailure = failure;
@@ -6153,7 +6240,8 @@ export class HubServer {
     const now = new Date().toISOString();
     this.state.updateHubSandbox(sandboxId, (s) => {
       s.phase = "sleeping";
-      s.llmToken = null; // immediately revoke LLM token while sleeping
+      s.llmToken = null;
+      s.mcpToken = null; // immediately revoke LLM token while sleeping
       s.sleepingSince = now;
       s.sleepReason = resolvedReason;
       s.parkedAt = park ? now : null;
