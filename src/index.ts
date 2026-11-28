@@ -129,6 +129,12 @@ export function createSentinelServer(
       return applySecurityHeaders(new Response("Not found", { status: 404 }));
     },
     websocket: {
+      // Compress large Hub RPC JSON frames when clients negotiate permessage-deflate.
+      // Bun only compresses frames where `sendText(..., true)` is passed, so binary media
+      // frames (JPEG/H.264) are never re-compressed.
+      perMessageDeflate: true,
+      sendPings: true,
+      idleTimeout: 120,
       open(ws) {
         if (hub && "kind" in ws.data && ws.data.kind === "hub") {
           hub.onWsOpen(ws as Bun.ServerWebSocket<HubWsData>);

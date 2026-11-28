@@ -181,6 +181,8 @@ import { ensureT3Project } from "./t3rpc.ts";
 export interface HubWsData {
   kind: "hub";
   clientId: string;
+  /** Client opted into T3's `frameParts=1` chunking protocol for large RPC frames. */
+  frameParts?: boolean;
   /** Streams this downstream client is subscribed to locally on the Hub: String(id) -> { rawId, tag, payload? }. */
   localStreams: Map<string, { rawId: string | number; tag: string; payload?: unknown }>;
   /** Active upstream-forwarded RPC requests owned by this client: String(clientReqId) -> { sandboxId, upReqId }. */
@@ -2445,6 +2447,7 @@ export class HubServer {
         data: {
           kind: "hub",
           clientId,
+          frameParts: url.searchParams.get("frameParts") === "1",
           localStreams: new Map(),
           upstreamRequests: new Map(),
         },
@@ -2811,13 +2814,9 @@ export class HubServer {
       return;
     }
     if (tag === "server.probe") {
-      const live = this.anyRunningSandbox();
-      const bridge = live ? this.bridges.get(live.sandboxId) : undefined;
-      if (bridge?.isOpen()) {
-        bridge.forwardToClient(ws, reqId, tag, payload, headers);
-      } else {
-        sendRpcExitSuccess(ws, reqId, { ok: true, serverVersion: this.buildDescriptor().serverVersion });
-      }
+      // Answer Hub liveness probes directly instead of forwarding to a Boat VM: a slow or busy
+      // VM must never stall the Hub's probe and force T3 Desktop to drop the whole connection.
+      sendRpcExitSuccess(ws, reqId, { serverTime: new Date().toISOString() });
       return;
     }
 
@@ -8187,9 +8186,61 @@ export function decodeRpcFrames<T>(raw: string): T[] {
   }
 }
 
+/**
+ * Target UTF-8 byte budget per chunk when a T3 client connects with `?frameParts=1`.
+ * Smaller than T3's 48 KiB default so each chunk arrives well within the client's 15 s
+ * liveness window even on degraded/high-latency links (each `\u001e`-prefixed part emits a
+ * client-side Pong tick in T3's `joinSocketFrameParts`).
+ */
+export const SOCKET_FRAME_PART_BYTES = 16_384;
+// Matches T3 Code's `packages/shared/src/socketFrameParts.ts`: ASCII Record Separator (0x1E),
+// which RFC 8259 forbids unescaped in JSON.
+export const SOCKET_FRAME_PART_PREFIX = "\u001e";
+/** Minimum JSON frame size (chars) before enabling permessage-deflate on a WebSocket frame. */
+const RPC_COMPRESS_MIN_CHARS = 1024;
+
+/**
+ * Splits a large outgoing RPC JSON frame into T3 `frameParts=1` chunks on UTF-8 byte
+ * boundaries without ever splitting a UTF-16 surrogate pair. If a non-JSON final segment
+ * itself begins with `\u001e`, it is emitted as a continuation part followed by an empty
+ * terminator frame so `joinSocketFrameParts` never mistakes it for another continuation part.
+ */
+export function splitSocketFrame(frame: string, partBytes = SOCKET_FRAME_PART_BYTES): string[] {
+  if (partBytes < 5 || frame.length * 3 <= partBytes) return [frame];
+  const parts: string[] = [];
+  let start = 0;
+  let bytes = 1; // reserve 1 byte for the leading `.` prefix
+  for (let i = 0; i < frame.length; ) {
+    const code = frame.charCodeAt(i);
+    const pair = code >= 0xd800 && code <= 0xdbff && i + 1 < frame.length;
+    const size = pair ? 4 : code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+    if (bytes + size > partBytes && i > start) {
+      parts.push(SOCKET_FRAME_PART_PREFIX + frame.slice(start, i));
+      start = i;
+      bytes = 1;
+    }
+    bytes += size;
+    i += pair ? 2 : 1;
+  }
+  const tail = frame.slice(start);
+  if (parts.length > 0 && tail.startsWith(SOCKET_FRAME_PART_PREFIX)) {
+    parts.push(SOCKET_FRAME_PART_PREFIX + tail, "");
+  } else {
+    parts.push(tail);
+  }
+  return parts;
+}
+
 function sendRpcFrame(ws: ServerWebSocket<HubWsData>, frame: Record<string, unknown>): void {
   try {
-    ws.sendText(JSON.stringify(frame));
+    const encoded = JSON.stringify(frame);
+    if (ws.data?.frameParts) {
+      for (const part of splitSocketFrame(encoded)) {
+        ws.sendText(part, part.length >= RPC_COMPRESS_MIN_CHARS);
+      }
+      return;
+    }
+    ws.sendText(encoded, encoded.length >= RPC_COMPRESS_MIN_CHARS);
   } catch {
     // client already closed
   }
