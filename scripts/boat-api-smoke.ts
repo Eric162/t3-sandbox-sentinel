@@ -1,9 +1,15 @@
 #!/usr/bin/env bun
 /**
- * Live smoke test of the boat-api provider against the real Boat API, with one throwaway VM:
- * create -> info -> exec -> pause -> info -> resume -> exec -> delete -> confirm gone.
+ * Live smoke test of the boat-api provider against the real Boat API, with one throwaway VM, through every
+ * provider call the Hub makes: create -> info -> list -> exec -> upload to ~/, a relative path, /tmp,
+ * /dev/shm and /opt (each read back with exec) -> download (home and /opt) -> exposePort on a tiny HTTP
+ * server (with `boat.hostVisibility`) -> listSnapshots -> pause -> info -> resume -> exec -> uploaded file
+ * survived -> [saveSnapshot] -> delete -> confirm gone.
  *
- *   SENTINEL_CONFIG=/path/to/sentinel.yaml bun run scripts/boat-api-smoke.ts [--snapshot <name>] [--size <type>]
+ *   SENTINEL_CONFIG=/path/to/sentinel.yaml bun run scripts/boat-api-smoke.ts [--snapshot <name>] [--size <type>] [--with-snapshot]
+ *
+ * `--with-snapshot` also saves a snapshot named like the VM. The provider cannot delete snapshots, so
+ * its name is printed for removal by hand.
  *
  * The config must use `provider.type: boat-api`. Auth is built exactly like `serve` (Sign in with Boat
  * tokens in `<stateDir>/boat-oauth.json`, refreshed and written back as needed, or `provider.apiKey`).
@@ -50,10 +56,17 @@ async function main(): Promise<number> {
   }
   console.log(
     `[smoke] provider=${provider.name} auth=${boatOAuth?.isConnected() ? "oauth" : "api-key"} name=${name} size=${args.size}` +
-      (args.snapshot ? ` snapshot=${args.snapshot}` : ""),
+      (args.snapshot ? ` snapshot=${args.snapshot}` : "") +
+      ` visibility=${config.boat.hostVisibility ?? "private"}${args.withSnapshot ? " with-snapshot" : ""}`,
   );
 
-  const run = startBoatApiSmoke(provider, { name, size: args.size, snapshot: args.snapshot });
+  const run = startBoatApiSmoke(provider, {
+    name,
+    size: args.size,
+    snapshot: args.snapshot,
+    hostVisibility: config.boat.hostVisibility,
+    withSnapshot: args.withSnapshot,
+  });
   let interrupted = false;
   const onSignal = (sig: string) => {
     if (interrupted) return;
