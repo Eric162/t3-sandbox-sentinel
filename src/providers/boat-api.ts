@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, posix } from "node:path";
 import { BOAT_DEFAULT_API_BASE, type BoatOAuthManager } from "../boat-oauth.ts";
 import {
   isLiveSandboxState,
@@ -42,6 +42,9 @@ export interface BoatApiProviderOptions {
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 const REMOTE_HOME = "/home/user";
+/** Boat's file API (`files/upload-url`, `files/download-url`) only accepts paths under these roots. */
+const DIRECT_TRANSFER_ROOTS = [REMOTE_HOME, "/tmp"] as const;
+const STAGING_DIR = "/tmp";
 
 class BoatApiError extends Error {
   constructor(
@@ -62,6 +65,70 @@ function normalizeRemotePath(remotePath: string): string {
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
+
+/** Absolute, normalized form of a remote path (`~` expanded; relative paths resolve against the home, like Boat). */
+export function absoluteRemotePath(remotePath: string): string {
+  const p = normalizeRemotePath(remotePath);
+  return p.startsWith("/") ? posix.normalize(p) : posix.join(REMOTE_HOME, p);
+}
+
+/** True when Boat's signed-URL file API accepts the path as is: it resolves under `/home/user` or `/tmp`. */
+export function isDirectTransferPath(remotePath: string): boolean {
+  const abs = absoluteRemotePath(remotePath);
+  return DIRECT_TRANSFER_ROOTS.some((root) => abs === root || abs.startsWith(`${root}/`));
+}
+
+/**
+ * Overwrites, then unlinks a staging file (`target` is already shell-quoted or a quoted `"$var"`). Staging
+ * files can hold secrets (Klav's one-time package, its tailnet key) and `/tmp` on Boat VMs is on disk, not
+ * tmpfs, so a plain `rm` would leave their contents in free blocks that a sleep snapshot keeps. Falls back to
+ * `rm` when `shred` is missing; never fails.
+ */
+function shredStagingFile(target: string): string {
+  return `{ shred -u ${target} 2>/dev/null || sudo -n shred -u ${target} 2>/dev/null || rm -f ${target} 2>/dev/null || sudo -n rm -f ${target} 2>/dev/null || true; }`;
+}
+
+/**
+ * Moves a staged upload into place, as the login user when it may write there, else with `sudo -n`.
+ * Mirrors `boat scp` (which writes as the login user): a file it creates belongs to the login user with
+ * `mode`; a file that already existed keeps its owner and mode and only gets new contents. Removes the
+ * staging file on success; the caller removes it on failure.
+ */
+export function buildStagedUploadScript(staged: string, dest: string, mode: string): string {
+  if (!/^[0-7]{3,4}$/.test(mode)) throw new Error(`invalid file mode "${mode}"`);
+  return [
+    "umask 077",
+    `s=${shellQuote(staged)}; d=${shellQuote(dest)}; dir=${shellQuote(posix.dirname(dest))}`,
+    "new=1",
+    `if [ -e "$d" ] || sudo -n test -e "$d" 2>/dev/null; then new=0; fi`,
+    // New parent dirs get 755 (the 077 umask is for the file copy only)
+    `if (umask 022 && mkdir -p "$dir") 2>/dev/null && cp "$s" "$d" 2>/dev/null; then`,
+    `  if [ "$new" = 1 ]; then chmod ${mode} "$d" || exit 1; fi`,
+    "else",
+    `  sudo -n sh -c 'umask 022 && mkdir -p "$1"' _ "$dir" && sudo -n cp "$s" "$d" || { echo "cannot write $d (as $(id -un) or with sudo -n)" >&2; exit 1; }`,
+    `  if [ "$new" = 1 ]; then sudo -n chown "$(id -u):$(id -g)" "$d" && sudo -n chmod ${mode} "$d" || exit 1; fi`,
+    "fi",
+    shredStagingFile(`"$s"`),
+  ].join("\n");
+}
+
+/** Copies `src` to a 0600 staging file owned by the login user, with `sudo -n` when it cannot read `src`. */
+export function buildStagedDownloadScript(src: string, staged: string): string {
+  return [
+    "umask 077",
+    `s=${shellQuote(src)}; t=${shellQuote(staged)}`,
+    `if cp "$s" "$t" 2>/dev/null; then exit 0; fi`,
+    shredStagingFile(`"$t"`),
+    `sudo -n cp "$s" "$t" && sudo -n chown "$(id -u):$(id -g)" "$t" && sudo -n chmod 600 "$t" || { echo "cannot read $s (as $(id -un) or with sudo -n)" >&2; exit 1; }`,
+  ].join("\n");
+}
+
+/** Best-effort shred of a staging file, never bound to the caller's signal. */
+export function stagingCleanupScript(staged: string): string {
+  return shredStagingFile(shellQuote(staged));
+}
+
+const errMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /**
  * Pure-HTTP Boat REST API provider (`https://boat.dev/api/v1`) supporting **Sign in with Boat**
@@ -512,18 +579,61 @@ export class BoatApiProvider implements SandboxProvider {
     return r.stdout;
   }
 
+  /**
+   * Boat's signed-URL file API only takes paths under `/home/user` or `/tmp`. Those go direct; any
+   * other path (e.g. `/dev/shm/…`, `/etc/…`) is uploaded to a unique file in `/tmp` and moved into
+   * place with `exec` (see `buildStagedUploadScript`). A direct request Boat still refuses with
+   * `invalid_path` (a symlinked or different work directory) is retried once through staging.
+   */
   async upload(id: string, localPath: string, remotePath: string, opts?: CommandOptions): Promise<void> {
-    const canonicalPath = normalizeRemotePath(remotePath);
+    if (isDirectTransferPath(remotePath)) {
+      const canonicalPath = normalizeRemotePath(remotePath);
+      try {
+        await this.signedUpload(id, localPath, canonicalPath, opts);
+        return;
+      } catch (err) {
+        if (!(err instanceof BoatApiError && err.code === "invalid_path")) {
+          throw new Error(`Boat API upload to ${remotePath} failed: ${errMessage(err)}`);
+        }
+        console.warn(`[boat-api] upload-url refused ${canonicalPath} (invalid_path); staging through ${STAGING_DIR}`);
+      }
+    }
+    await this.stagedUpload(id, localPath, absoluteRemotePath(remotePath), remotePath, opts);
+  }
+
+  private async stagedUpload(
+    id: string,
+    localPath: string,
+    dest: string,
+    remotePath: string,
+    opts?: CommandOptions,
+  ): Promise<void> {
+    const staged = `${STAGING_DIR}/.t3s-upload-${randomUUID()}`;
+    // New files get the local mode minus group/other write, like scp under the usual 022 umask
+    const mode = (statSync(localPath).mode & 0o777 & ~0o022).toString(8).padStart(3, "0");
+    try {
+      await this.signedUpload(id, localPath, staged, opts);
+      const r = await this.exec(id, buildStagedUploadScript(staged, dest, mode), 60, opts);
+      if (r.exitCode !== 0) {
+        throw new Error(`move into place failed (exit ${r.exitCode}): ${(r.stderr.trim() || r.stdout.trim()).slice(-400)}`);
+      }
+    } catch (err) {
+      await this.exec(id, stagingCleanupScript(staged), 30).catch(() => {});
+      throw new Error(`Boat API upload to ${remotePath} (staged at ${staged}) failed: ${errMessage(err)}`);
+    }
+  }
+
+  private async signedUpload(id: string, localPath: string, path: string, opts?: CommandOptions): Promise<void> {
     const { data } = await this.requestJson<{ url?: string; method?: string }>(
       "POST",
       `/sandboxes/${encodeURIComponent(id)}/files/upload-url`,
       {
-        body: { path: canonicalPath },
+        body: { path },
         timeoutMs: 30_000,
         signal: opts?.signal,
       },
     );
-    if (!data.url) throw new Error(`Boat API upload-url returned no url for ${canonicalPath}`);
+    if (!data.url) throw new Error(`Boat API upload-url returned no url for ${path}`);
     const bytes = readFileSync(localPath);
     const res = await this.fetchImpl(data.url, {
       method: data.method ?? "PUT",
@@ -531,27 +641,54 @@ export class BoatApiProvider implements SandboxProvider {
       signal: opts?.signal ?? AbortSignal.timeout(120_000),
     });
     if (!res.ok) {
-      throw new Error(`Boat signed upload to ${canonicalPath} failed: HTTP ${res.status}`);
+      throw new Error(`Boat signed upload to ${path} failed: HTTP ${res.status}`);
     }
   }
 
+  /** Same rule as `upload`: other paths are copied to a 0600 file in `/tmp` with `exec`, downloaded, then removed. */
   async download(id: string, remotePath: string, localPath: string, timeoutSecs = 60): Promise<void> {
-    const canonicalPath = normalizeRemotePath(remotePath);
+    if (isDirectTransferPath(remotePath)) {
+      const canonicalPath = normalizeRemotePath(remotePath);
+      try {
+        await this.signedDownload(id, canonicalPath, localPath, timeoutSecs);
+        return;
+      } catch (err) {
+        if (!(err instanceof BoatApiError && err.code === "invalid_path")) {
+          throw new Error(`Boat API download from ${remotePath} failed: ${errMessage(err)}`);
+        }
+        console.warn(`[boat-api] download-url refused ${canonicalPath} (invalid_path); staging through ${STAGING_DIR}`);
+      }
+    }
+    const staged = `${STAGING_DIR}/.t3s-download-${randomUUID()}`;
+    try {
+      const r = await this.exec(id, buildStagedDownloadScript(absoluteRemotePath(remotePath), staged), 60);
+      if (r.exitCode !== 0) {
+        throw new Error(`copy to staging failed (exit ${r.exitCode}): ${(r.stderr.trim() || r.stdout.trim()).slice(-400)}`);
+      }
+      await this.signedDownload(id, staged, localPath, timeoutSecs);
+    } catch (err) {
+      throw new Error(`Boat API download from ${remotePath} (staged at ${staged}) failed: ${errMessage(err)}`);
+    } finally {
+      await this.exec(id, stagingCleanupScript(staged), 30).catch(() => {});
+    }
+  }
+
+  private async signedDownload(id: string, path: string, localPath: string, timeoutSecs: number): Promise<void> {
     const { data } = await this.requestJson<{ url?: string; method?: string }>(
       "POST",
       `/sandboxes/${encodeURIComponent(id)}/files/download-url`,
       {
-        body: { path: canonicalPath },
+        body: { path },
         timeoutMs: 30_000,
       },
     );
-    if (!data.url) throw new Error(`Boat API download-url returned no url for ${canonicalPath}`);
+    if (!data.url) throw new Error(`Boat API download-url returned no url for ${path}`);
     const res = await this.fetchImpl(data.url, {
       method: data.method ?? "GET",
       signal: AbortSignal.timeout(timeoutSecs * 1000),
     });
     if (!res.ok) {
-      throw new Error(`Boat signed download from ${canonicalPath} failed: HTTP ${res.status}`);
+      throw new Error(`Boat signed download from ${path} failed: HTTP ${res.status}`);
     }
     const buf = new Uint8Array(await res.arrayBuffer());
     mkdirSync(dirname(localPath), { recursive: true });
