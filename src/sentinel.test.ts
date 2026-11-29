@@ -4719,6 +4719,265 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
   });
 
+  describe("archiving or settling a chat whose VM sleeps never wakes it", () => {
+    type HubClient = Awaited<ReturnType<typeof connectHubClient>>;
+    const until = async (cond: () => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) throw new Error("condition not met in time");
+        await Bun.sleep(20);
+      }
+    };
+    type Vm = ReturnType<typeof startFakeVmT3Server>;
+    const IDLE = { status: "idle", activeRunId: null, activityRunStatus: null };
+    const dispatch = (client: HubClient, reqId: string, threadId: string, type: string, extra: Record<string, unknown> = {}) =>
+      client.request(reqId, "orchestration.dispatchCommand", { type, commandId: `cmd-${reqId}`, threadId, ...extra });
+    const exitTagOf = async (client: HubClient, reqId: string) =>
+      ((await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === reqId)).exit as { _tag: string })._tag;
+    const dispatchedOnVm = (vm: Vm) =>
+      vm.seenMethods
+        .filter((m) => m.tag === "orchestration.dispatchCommand")
+        .map((m) => m.payload as { type: string; threadId?: string; commandId?: string });
+    function captureLogs(): string[] {
+      const logged: string[] = [];
+      const origLog = console.log;
+      console.log = (...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+        origLog(...args);
+      };
+      cleanups.push(() => (console.log = origLog));
+      return logged;
+    }
+
+    /**
+     * Chats "thread-a" and "thread-b" on one VM (idle), as the VM lists them, then the VM sleeps:
+     * parked when `parked` (both settled, the watchdog reported `all-archived`), else an idle sleep.
+     */
+    async function sleepingVmWithTwoChats(
+      prefix: string,
+      opts: { parked?: boolean; vm?: Parameters<typeof startFakeVmT3Server>[1]; boat?: Partial<SentinelConfig["boat"]> } = {},
+    ) {
+      const vm = startFakeVmT3Server(prefix, opts.vm ?? {});
+      cleanups.push(() => vm.server.stop(true));
+      const hub = await startHubWithVm(vm, `t3-sentinel-hub-${prefix}-`, {
+        patchConfig: (cfg) => ({
+          ...cfg,
+          boat: {
+            ...cfg.boat,
+            ...(opts.parked ? { deleteWhen: "archived-or-settled" as const, settleAction: "park" as const } : {}),
+            ...opts.boat,
+          },
+        }),
+      });
+      const client: HubClient = await connectHubClient(hub.handle, hub.cfg);
+      await launchThreadOnHub(client, "thread-a");
+      const sandboxId = hub.handle.state.listHubSandboxes()[0].sandboxId;
+      const settled = opts.parked ? { settledOverride: "settled", settledAt: new Date().toISOString() } : {};
+      vm.threads.set("thread-b", { ...vm.threads.get("thread-a")!, id: "thread-b", title: "Second chat" });
+      vm.pushThreadRow("thread-b", { ...IDLE, ...settled });
+      vm.pushThreadRow("thread-a", { ...IDLE, ...settled });
+      await client.waitForFrame(shellThreadUpdate("thread-a", (t) => t.status === "idle"));
+      await until(() => hub.handle.state.getHubSandbox(sandboxId)!.threadIds.includes("thread-b"));
+      if (opts.parked) {
+        await hub.handle.hub!.handleWatchdogEvent({ slot: `hub:${sandboxId}`, sandboxId, event: "all-archived" });
+        expect(hub.handle.state.getHubSandbox(sandboxId)!.parkedAt).toBeTruthy();
+      } else {
+        await hub.handle.hub!.sleepHubSandbox(sandboxId);
+      }
+      expect(hub.handle.state.getHubSandbox(sandboxId)!.phase).toBe("sleeping");
+      return { vm, client, sandboxId, ...hub };
+    }
+    const shellIds = async (client: HubClient, reqId: string) => {
+      client.request(reqId, "orchestration.subscribeShell");
+      const shell = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === reqId);
+      return (shell.values as Array<{ snapshot: { threads: Array<{ id: string }> } }>)[0].snapshot.threads.map((t) => t.id).sort();
+    };
+
+    test("archiving one chat of a parked VM (production 2026-11-29) is recorded without a wake; the VM gets it on its next wake", async () => {
+      const { vm, client, boat, handle, sandboxId, dir } = await sleepingVmWithTwoChats("asleep-archive-parked", { parked: true, vm: { applyArchive: true } });
+      const logged = captureLogs();
+      const seenBefore = dispatchedOnVm(vm).length;
+
+      dispatch(client, "arch", "thread-a", "thread.archive");
+      // The sidebar items the VM itself would send: removed from the active list, then the archived row
+      const removed = await client.waitForFrame(
+        (f) =>
+          f._tag === "Chunk" &&
+          f.requestId === "shell" &&
+          (f.values as Array<{ kind?: string; threadId?: string; location?: string }>).some(
+            (v) => v.kind === "thread.removed" && v.threadId === "thread-a" && v.location === "active",
+          ),
+      );
+      const archived = await client.waitForFrame(shellThreadUpdate("thread-a", (t) => typeof t.archivedAt === "string"));
+      expect(await exitTagOf(client, "arch")).toBe("Success");
+      const item = (archived.values as Array<{ kind: string; location?: string; thread?: { id: string } }>).find((v) => v.thread?.id === "thread-a")!;
+      expect(item.location).toBe("archive");
+      if (t3Contracts) {
+        for (const frame of [removed, archived]) {
+          for (const r of t3Contracts.decodeFrame("orchestration.subscribeShell", frame)) expect(r).toEqual({ ok: true });
+        }
+      }
+
+      expect(boat.resumed).toEqual([]);
+      const record = handle.state.getHubSandbox(sandboxId)!;
+      expect(record.phase).toBe("sleeping");
+      expect(record.parkedAt).toBeTruthy();
+      expect(record.queuedCommands?.map((c) => [c.threadId, c.payload.type, c.payload.commandId])).toEqual([["thread-a", "thread.archive", "cmd-arch"]]);
+      expect(dispatchedOnVm(vm).length).toBe(seenBefore);
+      expect(boat.deleted).toEqual([]);
+      expect(await shellIds(client, "shell-after")).toEqual(["thread-b"]);
+      expect(existsSync(join(dir, "hub-thread-shells", "thread-a.json"))).toBe(false);
+      expect(logged.some((l) => l.includes(`[hub] chat thread-a archived while ${sandboxId} sleeps: recorded without waking (1 command queued)`))).toBe(true);
+      // The same archive sent again (a resent request) is answered without a wake or a second entry
+      client.request("arch-again", "orchestration.dispatchCommand", { type: "thread.archive", commandId: "cmd-arch", threadId: "thread-a" });
+      expect(await exitTagOf(client, "arch-again")).toBe("Success");
+      expect(boat.resumed).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toHaveLength(1);
+
+      // A wake (the user continues the other chat) delivers it first; the VM's still-unarchived row at
+      // the wake never puts the chat back in the sidebar
+      await handle.hub!.wakeHubSandbox(sandboxId);
+      const sent = dispatchedOnVm(vm).slice(seenBefore);
+      expect(sent[0]).toMatchObject({ type: "thread.archive", threadId: "thread-a", commandId: "cmd-arch" });
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+      expect(await shellIds(client, "shell-woken")).toEqual(["thread-b"]);
+      expect(logged.some((l) => l.includes(`[hub] delivered 1 queued command(s) to ${sandboxId}`))).toBe(true);
+    });
+
+    test("settling a sleeping chat is recorded without a wake; the queued settle reaches the VM before a later message", async () => {
+      const { vm, client, boat, handle, sandboxId } = await sleepingVmWithTwoChats("asleep-settle");
+      const logged = captureLogs();
+      const seenBefore = dispatchedOnVm(vm).length;
+
+      dispatch(client, "settle", "thread-a", "thread.settle");
+      const settled = await client.waitForFrame(shellThreadUpdate("thread-a", (t) => t.settledOverride === "settled" && typeof t.settledAt === "string"));
+      expect(await exitTagOf(client, "settle")).toBe("Success");
+      if (t3Contracts) for (const r of t3Contracts.decodeFrame("orchestration.subscribeShell", settled)) expect(r).toEqual({ ok: true });
+      expect(boat.resumed).toEqual([]);
+      // deleteWhen "archived" (default): a settled chat keeps its VM asleep as it was
+      expect(handle.state.getHubSandbox(sandboxId)!.parkedAt ?? null).toBeNull();
+      expect(boat.deleted).toEqual([]);
+      expect(logged.some((l) => l.includes(`[hub] chat thread-a settled while ${sandboxId} sleeps: recorded without waking (1 command queued)`))).toBe(true);
+      // Queued with the time the user settled (the row shows the same), so it does not move on wake
+      const [queued] = handle.state.getHubSandbox(sandboxId)!.queuedCommands!;
+      expect(typeof queued.payload.settledAt).toBe("string");
+      const settledRow = (settled.values as Array<{ thread?: { id: string; settledAt?: string } }>).find((v) => v.thread?.id === "thread-a")!.thread!;
+      expect(settledRow.settledAt).toBe(queued.payload.settledAt as string);
+      if (t3Contracts) expect(t3Contracts.decodePayload("orchestration.dispatchCommand", queued.payload)).toEqual({ ok: true });
+
+      // A message still wakes the VM, and goes after what was recorded while it slept
+      client.request("send", "orchestration.dispatchCommand", appMessage("thread-b", "s1", "Next step"));
+      expect(await exitTagOf(client, "send")).toBe("Success");
+      await until(() => dispatchedOnVm(vm).some((c) => c.type === "message.dispatch"));
+      expect(boat.resumed).toEqual([sandboxId]);
+      const sent = dispatchedOnVm(vm).slice(seenBefore).map((c) => c.type);
+      expect(sent.indexOf("thread.settle")).toBeGreaterThanOrEqual(0);
+      expect(sent.indexOf("thread.settle")).toBeLessThan(sent.indexOf("message.dispatch"));
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+    });
+
+    test("settling the last open chat of a sleeping VM parks it without a wake (deleteWhen archived-or-settled)", async () => {
+      const { client, boat, handle, sandboxId } = await sleepingVmWithTwoChats("asleep-settle-park", {
+        boat: { deleteWhen: "archived-or-settled", settleAction: "park" },
+      });
+      const logged = captureLogs();
+      dispatch(client, "s1", "thread-a", "thread.settle");
+      expect(await exitTagOf(client, "s1")).toBe("Success");
+      expect(handle.state.getHubSandbox(sandboxId)!.parkedAt ?? null).toBeNull();
+      dispatch(client, "s2", "thread-b", "thread.settle");
+      expect(await exitTagOf(client, "s2")).toBe("Success");
+      await until(() => !!handle.state.getHubSandbox(sandboxId)!.parkedAt);
+      expect(boat.resumed).toEqual([]);
+      expect(boat.deleted).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands?.map((c) => c.payload.type)).toEqual(["thread.settle", "thread.settle"]);
+      expect(logged.some((l) => l.includes(`[hub] parked sleeping sandbox ${sandboxId} (my-app): its chats are settled — trigger: thread.settle of thread-b while asleep`))).toBe(true);
+    });
+
+    for (const archiveAction of ["delete", "stop"] as const) {
+      test(`archiving every chat of a sleeping VM ${archiveAction === "delete" ? "deletes it after archiveGraceSecs" : "keeps it stopped"} without a wake`, async () => {
+        const { client, boat, handle, sandboxId } = await sleepingVmWithTwoChats(`asleep-archive-all-${archiveAction}`, {
+          boat: { archiveAction, archiveGraceSecs: 0.2 },
+        });
+        dispatch(client, "a1", "thread-a", "thread.archive");
+        expect(await exitTagOf(client, "a1")).toBe("Success");
+        dispatch(client, "a2", "thread-b", "thread.archive");
+        expect(await exitTagOf(client, "a2")).toBe("Success");
+        await Bun.sleep(500);
+        expect(boat.resumed).toEqual([]);
+        if (archiveAction === "delete") {
+          // Deleted with its queue: nothing is ever delivered
+          expect(boat.deleted).toEqual([sandboxId]);
+          expect(handle.state.getHubSandbox(sandboxId)).toBeUndefined();
+        } else {
+          expect(boat.deleted).toEqual([]);
+          expect(handle.state.getHubSandbox(sandboxId)!.phase).toBe("sleeping");
+        }
+      });
+    }
+
+    test("an unarchive within archiveGraceSecs wakes the VM as before, after the queued archive, and keeps it", async () => {
+      const { vm, client, boat, handle, sandboxId } = await sleepingVmWithTwoChats("asleep-archive-undo", { boat: { archiveGraceSecs: 0.5 } });
+      const seenBefore = dispatchedOnVm(vm).length;
+      dispatch(client, "a1", "thread-a", "thread.archive");
+      expect(await exitTagOf(client, "a1")).toBe("Success");
+      dispatch(client, "a2", "thread-b", "thread.archive");
+      expect(await exitTagOf(client, "a2")).toBe("Success");
+      dispatch(client, "undo", "thread-b", "thread.unarchive");
+      expect(await exitTagOf(client, "undo")).toBe("Success");
+      await Bun.sleep(800);
+      expect(boat.resumed).toEqual([sandboxId]);
+      expect(boat.deleted).toEqual([]);
+      expect(dispatchedOnVm(vm).slice(seenBefore).map((c) => `${c.type} ${c.threadId}`)).toEqual([
+        "thread.archive thread-a",
+        "thread.archive thread-b",
+        "thread.unarchive thread-b",
+      ]);
+    });
+
+    test("a chat that still has work (a pending request) wakes its VM as before", async () => {
+      const { vm, client, boat, sandboxId, handle } = await sleepingVmWithTwoChats("asleep-settle-busy");
+      const row = { ...(handle.hub as unknown as { threadShells: Map<string, Record<string, unknown>> }).threadShells.get("thread-a")! };
+      (handle.hub as unknown as { threadShells: Map<string, Record<string, unknown>> }).threadShells.set("thread-a", {
+        ...row,
+        pendingRuntimeRequest: { kind: "user_input", blocking: true },
+      });
+      dispatch(client, "settle", "thread-a", "thread.settle");
+      expect(await exitTagOf(client, "settle")).toBe("Success");
+      expect(boat.resumed).toEqual([sandboxId]);
+      expect(dispatchedOnVm(vm).some((c) => c.type === "thread.settle" && c.threadId === "thread-a")).toBe(true);
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+    });
+
+    test("queued commands survive a Hub restart: still off the sidebar, delivered on the next wake", async () => {
+      const { vm, client, boat, handle, cfg, sandboxId } = await sleepingVmWithTwoChats("asleep-archive-restart", { parked: true, vm: { applyArchive: true } });
+      dispatch(client, "arch", "thread-a", "thread.archive");
+      expect(await exitTagOf(client, "arch")).toBe("Success");
+      handle.stop();
+
+      const handle2 = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+      cleanups.push(() => handle2.stop());
+      expect(handle2.state.getHubSandbox(sandboxId)!.queuedCommands?.map((c) => c.payload.commandId)).toEqual(["cmd-arch"]);
+      const client2: HubClient = await connectHubClient(handle2, cfg);
+      expect(await shellIds(client2, "shell-restart")).toEqual(["thread-b"]);
+      expect(boat.resumed).toEqual([]);
+      const seenBefore = dispatchedOnVm(vm).length;
+      await handle2.hub!.wakeHubSandbox(sandboxId);
+      expect(dispatchedOnVm(vm).slice(seenBefore)[0]).toMatchObject({ type: "thread.archive", threadId: "thread-a", commandId: "cmd-arch" });
+      expect(handle2.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+      expect(await shellIds(client2, "shell-woken")).toEqual(["thread-b"]);
+    });
+
+    test("a queued command the VM refuses is dropped, and the VM's own row replaces the Hub's", async () => {
+      const { vm, client, handle, sandboxId } = await sleepingVmWithTwoChats("asleep-settle-refused", { vm: { failCommands: ["thread.settle"] } });
+      dispatch(client, "settle", "thread-a", "thread.settle");
+      await client.waitForFrame(shellThreadUpdate("thread-a", (t) => t.settledOverride === "settled"));
+      await handle.hub!.wakeHubSandbox(sandboxId);
+      expect(dispatchedOnVm(vm).some((c) => c.type === "thread.settle")).toBe(true);
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+      await client.waitForFrame(shellThreadUpdate("thread-a", (t) => t.settledOverride !== "settled" && t.settledAt == null));
+    });
+  });
+
   describe("closing a chat whose VM is gone or unreachable", () => {
     type HubClient = Awaited<ReturnType<typeof connectHubClient>>;
     const until = async (cond: () => boolean, timeoutMs = 5_000) => {
