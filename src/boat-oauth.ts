@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { SentinelConfig } from "./config.ts";
 
 export const BOAT_DEFAULT_API_BASE = "https://boat.dev/api/v1";
 export const BOAT_DEFAULT_OAUTH_BASE = "https://boat.dev/api/boat/oauth2";
@@ -66,6 +67,23 @@ export interface BoatOAuthConfig {
   scopes?: string[];
   apiBaseUrl?: string;
   oauthBaseUrl?: string;
+}
+
+/**
+ * The Sign in with Boat manager `serve` uses: built only for `provider.type: boat-api` with a `clientId`,
+ * reading and refreshing `<stateDir>/boat-oauth.json`. Returns undefined otherwise (static API key or other provider).
+ */
+export function createBoatOAuthManagerFromConfig(config: SentinelConfig): BoatOAuthManager | undefined {
+  const prov = config.provider;
+  if (prov?.type !== "boat-api" || !prov.clientId) return undefined;
+  return new BoatOAuthManager(config.stateDir, {
+    clientId: prov.clientId,
+    clientSecret: prov.clientSecret,
+    redirectUri: prov.redirectUri ?? `https://${config.controlHost}/auth/boat/callback`,
+    scopes: prov.scopes,
+    apiBaseUrl: prov.baseUrl,
+    oauthBaseUrl: prov.oauthBaseUrl,
+  });
 }
 
 interface PendingAuthFlow {
