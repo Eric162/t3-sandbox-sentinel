@@ -8,6 +8,7 @@ import {
   buildStagedDownloadScript,
   buildStagedUploadScript,
   isDirectTransferPath,
+  stagingCleanupScript,
 } from "./boat-api.ts";
 
 const BASE = "https://boat.dev/api/v1";
@@ -155,7 +156,7 @@ describe("BoatApiProvider.upload: direct vs staged", () => {
     expect(err?.message).toContain(`staged at ${staged}`);
     expect(err?.message).toContain("cannot write /etc/t3/x");
     expect(mock.commands).toHaveLength(2);
-    expect(mock.commands[1]).toMatch(new RegExp(`^bash -lc 'rm -f .*${staged.replace(/\./g, "\\.")}`));
+    expect(mock.commands[1]).toMatch(new RegExp(`^bash -lc '\\{ shred -u .*${staged.replace(/\./g, "\\.")}`));
   });
 
   test("an aborted caller signal still runs the staging cleanup", async () => {
@@ -216,7 +217,7 @@ describe("BoatApiProvider.download: direct vs staged", () => {
     expect(mock.commands).toHaveLength(2);
     expect(mock.commands[0]).toContain("/etc/t3-smoke/f");
     expect(mock.commands[0]).toContain(staged);
-    expect(mock.commands[1]).toMatch(new RegExp(`^bash -lc 'rm -f .*${staged.replace(/\./g, "\\.")}`));
+    expect(mock.commands[1]).toMatch(new RegExp(`^bash -lc '\\{ shred -u .*${staged.replace(/\./g, "\\.")}`));
     expect(readFileSync(out, "utf8")).toBe("sys");
   });
 
@@ -288,5 +289,19 @@ describe("staging scripts under real bash", () => {
 
   test("rejects a non-octal mode", () => {
     expect(() => buildStagedUploadScript("/tmp/a", "/etc/b", "rwx")).toThrow("invalid file mode");
+  });
+
+  test("staging files are shredded, not just unlinked (/tmp on Boat VMs is on disk)", () => {
+    expect(buildStagedUploadScript("/tmp/.t3s-upload-x", "/dev/shm/k.pkg", "600")).toContain(`shred -u "$s"`);
+    expect(buildStagedDownloadScript("/opt/x", "/tmp/.t3s-download-x")).toContain(`shred -u "$t"`);
+    const staged = tricky();
+    Bun.spawnSync(["mkdir", "-p", join(staged, "..")]);
+    writeFileSync(staged, "one-time-secret");
+    const cleanup = stagingCleanupScript(staged);
+    expect(cleanup).toContain("shred -u");
+    expect(bash(cleanup).exitCode).toBe(0);
+    expect(existsSync(staged)).toBe(false);
+    // Already gone (or no shred and no rm rights): still never fails
+    expect(bash(cleanup).exitCode).toBe(0);
   });
 });

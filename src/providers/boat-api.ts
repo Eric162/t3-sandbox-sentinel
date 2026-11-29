@@ -79,6 +79,16 @@ export function isDirectTransferPath(remotePath: string): boolean {
 }
 
 /**
+ * Overwrites, then unlinks a staging file (`target` is already shell-quoted or a quoted `"$var"`). Staging
+ * files can hold secrets (Klav's one-time package, its tailnet key) and `/tmp` on Boat VMs is on disk, not
+ * tmpfs, so a plain `rm` would leave their contents in free blocks that a sleep snapshot keeps. Falls back to
+ * `rm` when `shred` is missing; never fails.
+ */
+function shredStagingFile(target: string): string {
+  return `{ shred -u ${target} 2>/dev/null || sudo -n shred -u ${target} 2>/dev/null || rm -f ${target} 2>/dev/null || sudo -n rm -f ${target} 2>/dev/null || true; }`;
+}
+
+/**
  * Moves a staged upload into place, as the login user when it may write there, else with `sudo -n`.
  * Mirrors `boat scp` (which writes as the login user): a file it creates belongs to the login user with
  * `mode`; a file that already existed keeps its owner and mode and only gets new contents. Removes the
@@ -98,7 +108,7 @@ export function buildStagedUploadScript(staged: string, dest: string, mode: stri
     `  sudo -n sh -c 'umask 022 && mkdir -p "$1"' _ "$dir" && sudo -n cp "$s" "$d" || { echo "cannot write $d (as $(id -un) or with sudo -n)" >&2; exit 1; }`,
     `  if [ "$new" = 1 ]; then sudo -n chown "$(id -u):$(id -g)" "$d" && sudo -n chmod ${mode} "$d" || exit 1; fi`,
     "fi",
-    `rm -f "$s" 2>/dev/null || sudo -n rm -f "$s" 2>/dev/null || true`,
+    shredStagingFile(`"$s"`),
   ].join("\n");
 }
 
@@ -108,14 +118,14 @@ export function buildStagedDownloadScript(src: string, staged: string): string {
     "umask 077",
     `s=${shellQuote(src)}; t=${shellQuote(staged)}`,
     `if cp "$s" "$t" 2>/dev/null; then exit 0; fi`,
-    `rm -f "$t" 2>/dev/null`,
+    shredStagingFile(`"$t"`),
     `sudo -n cp "$s" "$t" && sudo -n chown "$(id -u):$(id -g)" "$t" && sudo -n chmod 600 "$t" || { echo "cannot read $s (as $(id -un) or with sudo -n)" >&2; exit 1; }`,
   ].join("\n");
 }
 
-/** Best-effort removal of a staging file, never bound to the caller's signal. */
-function stagingCleanupScript(staged: string): string {
-  return `rm -f ${shellQuote(staged)} 2>/dev/null || sudo -n rm -f ${shellQuote(staged)} 2>/dev/null || true`;
+/** Best-effort shred of a staging file, never bound to the caller's signal. */
+export function stagingCleanupScript(staged: string): string {
+  return shredStagingFile(shellQuote(staged));
 }
 
 const errMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
