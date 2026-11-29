@@ -18,6 +18,7 @@ import {
 import {
   asSandboxProvider,
   hasCapability,
+  isLiveSandboxState,
   type LegacyBoatClient,
   type ResumeResult,
   type SandboxProvider,
@@ -272,9 +273,6 @@ interface LocalThreadSub {
 
 /** Commands that close a chat; for a chat still booting (or whose VM failed to start) they cancel the launch. */
 const CLOSING_COMMANDS = new Set(["thread.archive", "thread.delete", "thread.settle", "thread.auto-settle"]);
-
-/** A VM that is up: Boat reports it `running`, or `idle` when nothing in it is busy. */
-const isLiveSandboxState = (state: string | undefined): boolean => state === "running" || state === "idle";
 
 /** Boat refuses a resume while its stop is still snapshotting the VM. */
 const isSandboxStoppingError = (err: unknown): boolean =>

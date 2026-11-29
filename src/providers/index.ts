@@ -14,7 +14,9 @@ export { SandboxSdkProvider, type ExternalSdkProviderLike, type SandboxSdkProvid
 export {
   asSandboxProvider,
   hasCapability,
+  isLiveSandboxState,
   isSandboxProvider,
+  LIVE_SANDBOX_STATES,
   type CreateSandboxOptions,
   type ExecResult,
   type ExposedEndpoint,

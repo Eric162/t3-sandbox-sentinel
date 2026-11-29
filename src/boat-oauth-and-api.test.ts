@@ -1008,3 +1008,81 @@ describe("BoatApiProvider delete of VMs created outside this app (403 api_key_ac
     expect(make(dir).cliFallback).toBeUndefined();
   });
 });
+
+describe("BoatApiProvider treats idle as ready (Boat reports live VMs as idle)", () => {
+  const BASE = "https://boat.dev/api/v1";
+  const ID = "bx_ready123";
+
+  /** Mock Boat API: POST /sandboxes answers `postState`; each GET returns the next entry of `polled` (the last repeats). */
+  function readyMock(opts: { postState?: string; polled: string[] }) {
+    const calls: string[] = [];
+    let gets = 0;
+    const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url.slice(BASE.length)}`);
+      if (url === `${BASE}/sandboxes` && method === "POST") {
+        return Response.json({ ok: true, sandbox: { id: ID, name: "smoke", state: opts.postState ?? "provisioning" } }, { status: 202 });
+      }
+      if (url === `${BASE}/sandboxes/${ID}/resume` && method === "POST") {
+        return Response.json({ ok: true, sandbox: { id: ID, state: "starting" } }, { status: 202 });
+      }
+      if (url === `${BASE}/sandboxes/${ID}` && method === "GET") {
+        const state = opts.polled[Math.min(gets++, opts.polled.length - 1)];
+        return Response.json({ ok: true, sandbox: { id: ID, name: "smoke", state } });
+      }
+      return Response.json({ error: "unexpected", url, method }, { status: 500 });
+    };
+    const polls = () => calls.filter((c) => c === `GET /sandboxes/${ID}`).length;
+    return { fetch, calls, polls };
+  }
+
+  const provider = (fetch: ReturnType<typeof readyMock>["fetch"], readyTimeoutMs = 5_000) =>
+    new BoatApiProvider({ apiKey: "boat_secret", fetch, pollIntervalMs: 1, readyTimeoutMs });
+
+  test("create: POST answers a pending state, polling reaches idle -> resolves with the id", async () => {
+    const mock = readyMock({ postState: "provisioning", polled: ["provisioning", "starting", "idle"] });
+    expect(await provider(mock.fetch).create({ name: "smoke", size: "default" })).toBe(ID);
+    expect(mock.polls()).toBe(3);
+  });
+
+  test("create: POST already answers idle -> no polling", async () => {
+    const mock = readyMock({ postState: "idle", polled: ["idle"] });
+    expect(await provider(mock.fetch).create({ name: "smoke", size: "default" })).toBe(ID);
+    expect(mock.polls()).toBe(0);
+  });
+
+  test("create: running is still accepted", async () => {
+    const mock = readyMock({ postState: "provisioning", polled: ["starting", "running"] });
+    expect(await provider(mock.fetch).create({ name: "smoke", size: "default" })).toBe(ID);
+    expect(mock.polls()).toBe(2);
+  });
+
+  test("resume from stopped: polling reaches idle -> resumed", async () => {
+    const mock = readyMock({ polled: ["stopped", "starting", "idle"] });
+    expect(await provider(mock.fetch).resume(ID, "default")).toBe("resumed");
+    expect(mock.calls[0]).toBe(`POST /sandboxes/${ID}/resume`);
+    expect(mock.polls()).toBe(3);
+  });
+
+  test("resume: running is still accepted", async () => {
+    const mock = readyMock({ polled: ["stopped", "running"] });
+    expect(await provider(mock.fetch).resume(ID, "default")).toBe("resumed");
+  });
+
+  test("neither running nor idle -> create and resume still time out", async () => {
+    const create = readyMock({ postState: "provisioning", polled: ["provisioning"] });
+    await expect(provider(create.fetch, 30).create({ name: "smoke", size: "default" })).rejects.toThrow(
+      `Timed out waiting for Boat sandbox ${ID} to reach running/idle`,
+    );
+    const resume = readyMock({ polled: ["stopped"] });
+    await expect(provider(resume.fetch, 30).resume(ID, "default")).rejects.toThrow(
+      `Timed out waiting for Boat sandbox ${ID} to reach running/idle`,
+    );
+  });
+
+  test("info still reports idle as idle (states are not rewritten)", async () => {
+    const mock = readyMock({ polled: ["idle"] });
+    expect((await provider(mock.fetch).info(ID)).state).toBe("idle");
+  });
+});
