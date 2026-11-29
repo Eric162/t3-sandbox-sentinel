@@ -6,6 +6,12 @@
 
 `t3-boat-sentinel` runs as a tiny always-on sentinel daemon (Proxmox LXC, Raspberry Pi, or any $4 VPS — **none of your project code runs on the sentinel**) behind a single wildcard Cloudflare Tunnel.
 
+### Watch the 60s Launch Film
+
+[![Watch the t3-boat-sentinel launch film (60s, with voiceover)](docs/launch-video-poster.png)](https://github.com/OmarAlex24/t3-boat-sentinel/releases/download/launch-film-v2/t3-boat-sentinel-launch-v2-en.mp4)
+
+> **Just point your coding agent to this repo** — it ships with [`skills/t3-boat-sentinel/SKILL.md`](skills/t3-boat-sentinel/SKILL.md) and [`docs/AGENT-DEPLOY.md`](docs/AGENT-DEPLOY.md) with everything your agent needs to deploy Sentinel, configure **Sign in with Boat** (OAuth 2 + PKCE) + Better Auth dashboard login, and wire up your proxies and snapshots end-to-end.
+
 ---
 
 ## Why this exists
