@@ -97,6 +97,7 @@ class FakeProvider implements SandboxProvider {
     if (script.includes("http.server")) {
       this.calls.push(`serve ${id}`);
       expect(script).toContain(`http.server ${SMOKE_HTTP_PORT} --directory /tmp/t3-smoke-www-`);
+      expect(script).toContain("--bind 127.0.0.1");
       return { exitCode: 0, stdout: "", stderr: "" };
     }
     const m = /^p=("\$HOME"\/)?'([^']*)';/.exec(script);

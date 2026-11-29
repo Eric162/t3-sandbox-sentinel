@@ -154,7 +154,9 @@ export function smokeServerScript(port: number, tag: string): string {
   const dir = `/tmp/t3-smoke-www-${tag}`;
   return [
     `mkdir -p ${dir} && echo t3-smoke-www > ${dir}/index.html`,
-    `nohup setsid python3 -m http.server ${port} --directory ${dir} >/dev/null 2>&1 </dev/null &`,
+    // Loopback only, like T3 on 3773: Boat's localhost relay binds the VM's external IPs on this port, so a server
+    // on all interfaces makes `host` fail with 500 localhost_relay_failed (seen live 2026-11-29)
+    `nohup setsid python3 -m http.server ${port} --directory ${dir} --bind 127.0.0.1 >/dev/null 2>&1 </dev/null &`,
     `for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && exit 0; sleep 0.2; done`,
     `echo "http server did not listen on ${port}" >&2; exit 1`,
   ].join("\n");
