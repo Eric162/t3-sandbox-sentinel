@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
-import type { ProjectConfig, SentinelConfig } from "./config.ts";
+import { parseGitIdentityConfig, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
 
@@ -540,6 +540,8 @@ export interface AutoProjectInput {
   size?: string;
   klavProfiles?: string[];
   klavTtl?: string;
+  /** Per-project git identity (`projects.<name>.git`); validated like the config file's. */
+  git?: unknown;
   defaultProvider?: string;
   defaultModel?: string;
 }
@@ -615,6 +617,7 @@ export function buildAutoProjectConfig(input: AutoProjectInput): { name: string;
     "fi",
   ].join("\n");
   const bootCmd = `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
+  const git = parseGitIdentityConfig(input.git, "git");
   const project: ProjectConfig = {
     snapshot: `env-${name}`,
     repo: remoteUrl,
@@ -627,6 +630,7 @@ export function buildAutoProjectConfig(input: AutoProjectInput): { name: string;
     ...(input.klavProfiles && input.klavProfiles.length > 0
       ? { klav: { profiles: input.klavProfiles, ...(input.klavTtl ? { ttl: input.klavTtl } : {}) } }
       : {}),
+    ...(git ? { git } : {}),
   };
   return { name, project };
 }

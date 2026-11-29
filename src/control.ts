@@ -449,6 +449,7 @@ export class ControlPlane {
           size?: string;
           klavProfiles?: string[];
           klavTtl?: string;
+          git?: { userName?: string; userEmail?: string };
           defaultProvider?: string;
           defaultModel?: string;
           bake?: boolean;

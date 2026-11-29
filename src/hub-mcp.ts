@@ -467,6 +467,11 @@ const MCP_TOOLS = [
         size: { type: "string" },
         klavProfiles: { type: "array", items: { type: "string" } },
         klavTtl: { type: "string" },
+        git: {
+          type: "object",
+          description: "Git identity for this repo's chat VMs (overrides sentinel.yaml's top-level git).",
+          properties: { userName: { type: "string" }, userEmail: { type: "string" } },
+        },
         bake: { type: "boolean" },
       },
       required: ["repo"],
@@ -3330,6 +3335,7 @@ export class HubMcpHandler {
         ? args.klavProfiles.filter((p): p is string => typeof p === "string")
         : undefined,
       klavTtl: typeof args.klavTtl === "string" ? args.klavTtl : undefined,
+      git: args.git,
     });
 
     this.state.addDynamicProject(name, project);
