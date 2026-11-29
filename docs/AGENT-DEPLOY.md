@@ -10,7 +10,7 @@ Read https://github.com/OmarAlex24/t3-boat-sentinel/blob/main/docs/AGENT-DEPLOY.
 Ask me first whether I want:
 (A) Self-hosted on my Proxmox LXC / VPS / Docker (~$0–$4/mo, full Boat CLI snapshots + private previews + optional LAN LLM proxy), or
 (B) Serverless on Cloudflare Workers + Durable Objects ($5/mo Workers Paid, zero VPS to manage, HTTP sandbox providers like Daytona/E2B/Freestyle/Boat API).
-Then ask only for the domain and any credentials needed, set up Cloudflare Access on the control plane, and verify everything end-to-end.
+Then ask only for the domain, my git name and email for commits in chat VMs, and any credentials needed, set up Cloudflare Access on the control plane, and verify everything end-to-end.
 ```
 
 ---
@@ -35,6 +35,7 @@ Ask the user for:
 3. Sandbox provider: **Boat** (default) or an `@opencoredev/sandbox-sdk` adapter (`daytona`, `e2b`, `docker`, `freestyle`, `boxd`, `upstash`, `railway`).
 4. First GitHub repo(s) to pre-bake (e.g. `owner/repo`) and desired default VM size (`default`, `medium`, `large`).
 5. Optional: LLM gateway URL/key (`llmProxy`), Cloudflare API token (to automate Tunnel + Access), and email for Cloudflare Access.
+6. Git identity for commits made inside chat VMs: name and email (`git.userName`, `git.userEmail`). Suggest their GitHub noreply address (`<id>+<login>@users.noreply.github.com`, listed at github.com/settings/emails) so their real email stays private. Without it, agents in every chat ask the user who they are or cannot commit.
 
 ### 2. Install & configure Sentinel on the host
 ```bash
@@ -44,13 +45,15 @@ bash scripts/install-lxc.sh   # or use `docker compose --profile tunnel up -d`
 bun run sentinel init         # creates sentinel.yaml (0600) with random controlSecret
 ```
 - **Connecting Boat (pick one):**
-  - **Recommended — Sign in with Boat (OAuth 2 + PKCE, zero CLI):** Create a Boat OAuth app (`boat app create "T3 Sentinel" --redirect-uri https://boat-ctrl.<domain>/api/auth/callback/boat`, or via `boat.dev/dashboard?tab=apps`; also add `https://boat-ctrl.<domain>/auth/boat/callback` if you want standalone reconnect). Set `provider: { type: boat-api, clientId: "${BOAT_OAUTH_CLIENT_ID}", clientSecret: "${BOAT_OAUTH_CLIENT_SECRET}" }` in `sentinel.yaml`. Open `https://boat-ctrl.<domain>/` and click **Sign in with Boat** — Better Auth + SQLite (`<stateDir>/auth.sqlite`) signs the owner into the dashboard with an `HttpOnly` session cookie AND connects `BoatApiProvider` in 1 click (or run `bun run sentinel boat-login` for a CLI URL). Lock down ownership with `security.dashboardAuth.allowedEmails: [<user-email>]` (by default, the first user becomes the sole owner).
+  - **Recommended — Sign in with Boat (OAuth 2 + PKCE, zero CLI):** Create a Boat OAuth app (`boat app create "T3 Sentinel" --redirect-uri https://boat-ctrl.<domain>/api/auth/callback/boat`, or via `boat.dev/dashboard?tab=apps`; also add `https://boat-ctrl.<domain>/auth/boat/callback` if you want standalone reconnect). Set `provider: { type: boat-api, clientId: "${BOAT_OAUTH_CLIENT_ID}", clientSecret: "${BOAT_OAUTH_CLIENT_SECRET}" }` in `sentinel.yaml`. Open `https://boat-ctrl.<domain>/` and click **Sign in with Boat** — Better Auth + SQLite (`<stateDir>/auth.sqlite`) signs the owner into the dashboard with an `HttpOnly` session cookie AND connects `BoatApiProvider` in 1 click (or run `bun run sentinel boat-login` for a CLI URL). Lock down ownership with `security.dashboardAuth.allowedEmails: [<user-email>]` (by default, the first user becomes the sole owner). Then run the smoke test in step 5.
+    - Already running on the Boat CLI? Follow step 6 instead of just adding the block.
   - **Classic — Boat CLI on the host:** Leave `provider` omitted and have the user complete `boat onboard` once on the host.
 - If using `@opencoredev/sandbox-sdk`, run `bun add @opencoredev/sandbox-sdk` and set `provider: { type: sandbox-sdk, adapter: <name>, options: {} }` in `sentinel.yaml`.
 - If using Celesto, set `provider: { type: celesto }` and `CELESTO_API_KEY` in sentinel's environment, use a paid plan (`standard` or larger), and read the limits in [Celesto](../README.md#celesto) (no snapshots, uploads inside exec requests, public URLs, no sign-in persistence).
 - Recommended `sentinel.yaml` defaults:
   - `hub: { host: boat.<domain>, label: Boat, maxSandboxes: 20 }`
   - `slots: []`
+  - `git: { userName: "<name>", userEmail: "<email>" }` from step 1. Sentinel runs `git config --global` with them before T3 starts on every new chat VM and in bakes, so no re-bake is needed. `projects.<name>.git` overrides it field by field.
   - `boat.hostVisibility: private` (enforces Boat's `_port_auth` cookie gate → external scanners get `403`)
   - `boat.defaultSize: large` (or `default` for lower cost)
   - `boat.deleteWhen: archived-or-settled`, `boat.archiveAction: delete`
@@ -93,6 +96,19 @@ Verify all security invariants before finishing:
 - `POST https://boat-ctrl.<domain>/internal/watchdog` (invalid Bearer) → `401` (NOT `302`!).
 - `GET https://boat.<domain>/.well-known/t3/environment` → `200` JSON with `capabilities.projectCloneTracking: true`.
 - `GET https://boat.<domain>/robots.txt` → `Disallow: /`.
+- With `provider.type: boat-api`: `SENTINEL_CONFIG=/opt/t3-boat-sentinel/sentinel.yaml bun run scripts/boat-api-smoke.ts --snapshot base-t3` must end with `[smoke] OK: all steps passed`. It boots one throwaway VM, goes through every provider call the Hub makes and deletes the VM. Run it within the hour after signing in: the running service keeps its tokens in memory, and if the script has to refresh them, the service's refresh token stops working (refresh tokens rotate).
+- Start one chat from T3 and confirm its VM boots (`[hub] sandbox <id> ready for thread=` in `journalctl -u t3-boat-sentinel`).
+
+### 6. Switch an Existing Install from the Boat CLI to Sign in with Boat
+A restart kills any chat VM boot, wake or bake in flight. Before each restart below, wait until `bun run sentinel status` shows no Hub sandbox in `provisioning` and the last 3 minutes of `journalctl -u t3-boat-sentinel` have no `[hub] spawning fresh VM` or `[hub] waking sleeping sandbox` line without a later `ready for thread=`, `held messages sent to` or failure line.
+1. Create the OAuth app as in step 2. Keep the Boat CLI installed and signed in.
+2. Back up the config (`cp -p sentinel.yaml sentinel.yaml.bak-pre-boat-api`; it holds the `controlSecret`, so keep it 0600 and untracked). Add the `provider:` block, restart, and click **Sign in with Boat**.
+3. Run the smoke test from step 5 right away. If it fails, restore the backup and restart. The token stays in `<stateDir>/boat-oauth.json` for the next try.
+4. The switch is done only after the journal shows one real chat boot (`[hub] sandbox <id> ready for thread=`) and one real wake of a sleeping chat (`settings replay on <id>` or `held messages sent to <id>`). A `spawning fresh VM` line or a VM in Boat's list is not proof. On a failed boot or wake (`VM boot for thread=… failed`, `wake of sandbox … failed`), roll back: remove the `provider:` block (no block means the CLI) and restart.
+5. Keep the Boat CLI signed in while VMs created by the CLI remain. The OAuth scope `sandbox.delete-own` cannot delete them (`403 api_key_action_forbidden`), so Sentinel stops each one and deletes it with the CLI (`boat.bin`). Once every chat started before the switch has been archived, ask the user before running `boat logout`: it also removes the CLI as a way back.
+
+### 7. Updates Deploy Themselves
+Self-update is on by default (`selfUpdate`). Every hour, a clean checkout of `main` fast-forwards from `origin/main`. Sentinel then restarts once no spawn, wake, bake or teardown is running, and systemd (`Restart=always`) brings it back. Merging to `main` is the deploy: don't `git pull` or restart by hand for an update. Untracked files (`sentinel.yaml`, its backups, local assets) don't block it. Edits to tracked files or another checked-out branch do, and `GET /api/self-update` gives the reason in `ineligibleReason`. `bun run sentinel self-update` checks right away.
 
 ---
 

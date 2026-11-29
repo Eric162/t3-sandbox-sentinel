@@ -60,3 +60,9 @@ bun run sentinel revoke hub
 
 ### 6. Turn on Devin and Antigravity
 Follow "Devin and Antigravity" in the repo's `README.md` and start the settings file from `t3-settings.example.json`. After changing `t3.settingsFile`, `t3.prepareAcpAgents` or `t3.installProviders`, bake `base` first and then every project (`sentinel_bake`), or chats show the providers as "Not found". Provider sign-in needs a running chat VM. `bun run sentinel forget-session antigravity` deletes the stored Antigravity sign-in.
+
+### 7. Deploy or reconfigure a user's Sentinel
+Follow `docs/AGENT-DEPLOY.md` in this repo. Steps agents tend to miss:
+- **Git identity:** ask the user for the name and email to commit with (suggest their GitHub noreply address) and set `git: { userName, userEmail }` in `sentinel.yaml`. Without it, agents in every chat VM ask the user who they are. New chat VMs pick it up at boot; no re-bake is needed.
+- **Switching from the Boat CLI to Sign in with Boat (`provider.type: boat-api`):** follow step 6 of the runbook. Wait for no boot, wake or bake in flight before each restart, run `scripts/boat-api-smoke.ts` right after signing in, and count the switch as done only after one real chat boot and one real wake. Keep the Boat CLI signed in until the VMs it created are gone, since the OAuth app cannot delete them.
+- **Updates:** self-update is on by default and deploys `origin/main` within the hour, so merging to `main` is the deploy. Don't `git pull` on the host.
