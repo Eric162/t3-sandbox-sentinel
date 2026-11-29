@@ -901,8 +901,9 @@ export class LifecycleManager {
       if (hasCapability(this.boat, "pause") && this.boat.pause) {
         beginStep("stop");
         await abortable(this.boat.pause(tempId), signal);
-        // `boat stop` transitions through `archiving` before reaching `stopped`; wait until snapshotable.
-        await this.waitUntilStopped(tempId, 180_000, signal);
+        // `boat stop` transitions through `archiving` before reaching `stopped`; wait until snapshotable. Through
+        // the REST API that covers the whole disk archive: 2m38s for t3code's deps, over 3 min on another try.
+        await this.waitUntilStopped(tempId, 600_000, signal);
       }
       // Last point a cancel can land: from "save" on (no await in between) the snapshot is finished, not abandoned
       throwIfBakeCancelled(signal);

@@ -1085,8 +1085,8 @@ export class HubServer {
   wakeBridgeTimeoutMs = 20_000;
   /** Poll interval while a stopped VM is still `stopping` (Boat's `stop` returns before its snapshot ends). */
   stopSettlePollMs = 1_000;
-  /** How long a resize or wake waits for a `stopping` VM to reach `stopped` before giving up. */
-  stopSettleTimeoutMs = 120_000;
+  /** How long a resize or wake waits for a `stopping`/`archiving` VM to reach `stopped` before giving up (the REST API's archive took up to 2m38s). */
+  stopSettleTimeoutMs = 600_000;
   /** How long archive or delete waits for a VM's bridge before treating the VM as unreachable. */
   closeBridgeTimeoutMs = 8_000;
   /** Delay between a VM bridge's reconnect attempts. */
@@ -5879,15 +5879,16 @@ export class HubServer {
   }
 
   /**
-   * Waits until the provider no longer reports the VM `stopping`. Boat's `stop` returns while the VM is
-   * still being snapshotted (7–15 s), and a `resume` in that window fails with `sandbox_stopping`.
-   * Returns at once when the VM is past `stopping` or `info` fails; throws once `stopSettleTimeoutMs` passes.
+   * Waits until the provider no longer reports the VM `stopping` (CLI) or `archiving` (REST API). Boat's `stop`
+   * returns while the VM is still being snapshotted (7–15 s via the CLI, minutes via the API for a big disk), and a
+   * `resume` in that window fails with `sandbox_stopping`.
+   * Returns at once when the VM is past that or `info` fails; throws once `stopSettleTimeoutMs` passes.
    */
   private async waitForSandboxStopped(sandboxId: string): Promise<void> {
     const deadline = Date.now() + this.stopSettleTimeoutMs;
     for (;;) {
       const info = await this.boat.info(sandboxId).catch(() => null);
-      if (info?.state !== "stopping") return;
+      if (info?.state !== "stopping" && info?.state !== "archiving") return;
       if (Date.now() >= deadline) {
         throw new Error(`Sandbox ${sandboxId} is still stopping after ${Math.round(this.stopSettleTimeoutMs / 1000)}s`);
       }

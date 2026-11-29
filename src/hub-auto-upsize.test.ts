@@ -307,6 +307,8 @@ class MiniBoatClient {
   resumeGate: Promise<void> | null = null;
   /** Like Boat: when set, `stop` leaves the VM `stopping` until `info` has been polled this many times. */
   stopPolls = 0;
+  /** The transient state `stop` leaves: `stopping` like the CLI, or `archiving` like the REST API. */
+  stoppingState: "stopping" | "archiving" = "stopping";
   private stoppingPollsLeft = new Map<string, number>();
   infoCalls = 0;
   /** Resumes refused with `sandbox_stopping`. */
@@ -325,7 +327,7 @@ class MiniBoatClient {
     if (!sb) throw new Error(`sandbox ${id} not found`);
     this.infoCalls++;
     const left = this.stoppingPollsLeft.get(id);
-    if (sb.state === "stopping" && left !== undefined) {
+    if ((sb.state === "stopping" || sb.state === "archiving") && left !== undefined) {
       if (left <= 1) {
         this.stoppingPollsLeft.delete(id);
         sb.state = "stopped";
@@ -342,7 +344,7 @@ class MiniBoatClient {
     if (this.resumeGate) await this.resumeGate;
     const sb = this.sandboxes.get(id);
     if (!sb) return "data_expired";
-    if (sb.state === "stopping") {
+    if (sb.state === "stopping" || sb.state === "archiving") {
       this.resumeRefusals++;
       throw new Error(`boat resume failed: {"error":{"code":"sandbox_stopping","message":"sandbox is stopping"}}`);
     }
@@ -355,7 +357,7 @@ class MiniBoatClient {
     this.stopped.push(id);
     const sb = this.sandboxes.get(id);
     if (sb) {
-      sb.state = this.stopPolls > 0 ? "stopping" : "stopped";
+      sb.state = this.stopPolls > 0 ? this.stoppingState : "stopped";
       if (this.stopPolls > 0) this.stoppingPollsLeft.set(id, this.stopPolls);
       sb.stoppedAt = new Date().toISOString();
     }
@@ -685,6 +687,20 @@ describe("resume after a stop that is still stopping", () => {
     expect(boat.resumeRefusals).toBe(0);
     expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
     expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", phase: "running" });
+    expect(handle.state.getHubSandbox("sb-1")!.wakeFailure ?? null).toBeNull();
+  });
+
+  test("boat-api: upsize also waits while the REST API reports the stopped VM `archiving` (2026-11-29: 409 sandbox_stopping)", async () => {
+    const { handle, boat } = await setupHub();
+    handle.hub!.stopSettlePollMs = 5;
+    boat.stopPolls = 3;
+    boat.stoppingState = "archiving";
+
+    await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+
+    expect(boat.stopped).toEqual(["sb-1"]);
+    expect(boat.resumeRefusals).toBe(0);
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
     expect(handle.state.getHubSandbox("sb-1")!.wakeFailure ?? null).toBeNull();
   });
 
