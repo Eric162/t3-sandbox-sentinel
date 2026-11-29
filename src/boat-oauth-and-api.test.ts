@@ -828,7 +828,7 @@ describe("Sentinel automatic self-update (SelfUpdater)", () => {
           if (line === "git rev-parse --is-inside-work-tree") return { exitCode: 0, stdout: "true\n", stderr: "" };
           if (line === "git rev-parse --abbrev-ref HEAD") return { exitCode: 0, stdout: "main\n", stderr: "" };
           if (line === "git rev-parse --short HEAD") return { exitCode: 0, stdout: pulled ? "def5678\n" : "abc1234\n", stderr: "" };
-          if (line === "git status --porcelain") return { exitCode: 0, stdout: "", stderr: "" };
+          if (line === "git status --porcelain --untracked-files=no") return { exitCode: 0, stdout: "", stderr: "" };
           if (line === "git fetch --quiet origin main") return { exitCode: 0, stdout: "", stderr: "" };
           if (line === "git rev-parse --short origin/main") return { exitCode: 0, stdout: "def5678\n", stderr: "" };
           if (line === "git rev-list --count HEAD..origin/main") return { exitCode: 0, stdout: pulled ? "0\n" : "2\n", stderr: "" };
@@ -869,7 +869,7 @@ describe("Sentinel automatic self-update (SelfUpdater)", () => {
           if (line === "git rev-parse --is-inside-work-tree") return { exitCode: 0, stdout: "true\n", stderr: "" };
           if (line === "git rev-parse --abbrev-ref HEAD") return { exitCode: 0, stdout: "feat/wip\n", stderr: "" };
           if (line === "git rev-parse --short HEAD") return { exitCode: 0, stdout: "abc1234\n", stderr: "" };
-          if (line === "git status --porcelain") return { exitCode: 0, stdout: "", stderr: "" };
+          if (line === "git status --porcelain --untracked-files=no") return { exitCode: 0, stdout: "", stderr: "" };
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       },
@@ -879,6 +879,37 @@ describe("Sentinel automatic self-update (SelfUpdater)", () => {
     expect(status.ineligibleReason).toContain("feat/wip");
     const res = await updater.apply();
     expect(res.ok).toBe(false);
+  });
+
+  test("ignores untracked files but still refuses tracked local changes", async () => {
+    let porcelain = "";
+    const statusCmds: string[] = [];
+    const updater = new SelfUpdater(
+      { enabled: true, autoApply: true, branch: "main" },
+      {
+        repoDir: "/tmp/fake-repo",
+        runCmd: async (cmd) => {
+          const line = cmd.join(" ");
+          if (line === "git rev-parse --is-inside-work-tree") return { exitCode: 0, stdout: "true\n", stderr: "" };
+          if (line === "git rev-parse --abbrev-ref HEAD") return { exitCode: 0, stdout: "main\n", stderr: "" };
+          if (line === "git rev-parse --short HEAD") return { exitCode: 0, stdout: "abc1234\n", stderr: "" };
+          if (line.startsWith("git status")) {
+            statusCmds.push(line);
+            return { exitCode: 0, stdout: porcelain, stderr: "" };
+          }
+          if (line === "git rev-list --count HEAD..origin/main") return { exitCode: 0, stdout: "0\n", stderr: "" };
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    );
+    // git filters untracked files (e.g. sentinel.yaml.bak-*) out of the porcelain output itself
+    expect((await updater.check()).eligible).toBe(true);
+    expect(statusCmds).toEqual(["git status --porcelain --untracked-files=no"]);
+
+    porcelain = " M src/hub.ts\n";
+    const dirty = await updater.check();
+    expect(dirty.eligible).toBe(false);
+    expect(dirty.ineligibleReason).toContain("uncommitted");
   });
 });
 

@@ -203,7 +203,8 @@ export class SelfUpdater {
       const [headRefRes, headShaRes, dirtyRes] = await Promise.all([
         this.runCmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], { cwd: this.repoDir, timeoutMs: 10_000 }),
         this.runCmd(["git", "rev-parse", "--short", "HEAD"], { cwd: this.repoDir, timeoutMs: 10_000 }),
-        this.runCmd(["git", "status", "--porcelain"], { cwd: this.repoDir, timeoutMs: 10_000 }),
+        // Untracked files (config backups, local assets) can't be lost by `pull --ff-only`, which refuses to overwrite them
+        this.runCmd(["git", "status", "--porcelain", "--untracked-files=no"], { cwd: this.repoDir, timeoutMs: 10_000 }),
       ]);
 
       this.currentCommit = headShaRes.exitCode === 0 ? headShaRes.stdout.trim() : null;
