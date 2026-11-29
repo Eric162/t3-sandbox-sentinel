@@ -7,6 +7,14 @@ export interface SandboxInfo {
   stoppedAt?: string | null;
 }
 
+/** Sandbox states that mean the VM is up: Boat reports `running`, or `idle` when nothing in it is busy. */
+export const LIVE_SANDBOX_STATES: readonly string[] = ["running", "idle"];
+
+/** True when a provider state means the VM is up and usable (`running` or `idle`). */
+export function isLiveSandboxState(state: string | undefined): boolean {
+  return state !== undefined && LIVE_SANDBOX_STATES.includes(state);
+}
+
 export interface ExecResult {
   exitCode: number | null;
   stdout: string;

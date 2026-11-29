@@ -9,7 +9,7 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/index.ts";
-import { BoatOAuthManager } from "./boat-oauth.ts";
+import { createBoatOAuthManagerFromConfig, type BoatOAuthManager } from "./boat-oauth.ts";
 import { loadConfig, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
@@ -53,18 +53,7 @@ export function createSentinelServer(
     selfUpdater?: SelfUpdater;
   } = {},
 ): SentinelServerHandle {
-  const boatOAuth =
-    opts.boatOAuth ??
-    (config.provider?.type === "boat-api" && config.provider.clientId
-      ? new BoatOAuthManager(config.stateDir, {
-          clientId: config.provider.clientId,
-          clientSecret: config.provider.clientSecret,
-          redirectUri: config.provider.redirectUri ?? `https://${config.controlHost}/auth/boat/callback`,
-          scopes: config.provider.scopes,
-          apiBaseUrl: config.provider.baseUrl,
-          oauthBaseUrl: config.provider.oauthBaseUrl,
-        })
-      : undefined);
+  const boatOAuth = opts.boatOAuth ?? createBoatOAuthManagerFromConfig(config);
   const dashboardAuth =
     opts.dashboardAuth ??
     (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(config, { boatOAuth }) : undefined);

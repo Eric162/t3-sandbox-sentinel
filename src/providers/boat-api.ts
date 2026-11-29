@@ -2,15 +2,17 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { BOAT_DEFAULT_API_BASE, type BoatOAuthManager } from "../boat-oauth.ts";
-import type {
-  CommandOptions,
-  CreateSandboxOptions,
-  ExecResult,
-  ExposedEndpoint,
-  ProviderCapability,
-  ResumeResult,
-  SandboxInfo,
-  SandboxProvider,
+import {
+  isLiveSandboxState,
+  LIVE_SANDBOX_STATES,
+  type CommandOptions,
+  type CreateSandboxOptions,
+  type ExecResult,
+  type ExposedEndpoint,
+  type ProviderCapability,
+  type ResumeResult,
+  type SandboxInfo,
+  type SandboxProvider,
 } from "./types.ts";
 
 export interface BoatApiProviderOptions {
@@ -28,6 +30,8 @@ export interface BoatApiProviderOptions {
   fetch?: (input: string | URL, init?: RequestInit) => Promise<Response>;
   /** Poll interval in ms when waiting for sandbox/snapshot transitions (default 1500ms). */
   pollIntervalMs?: number;
+  /** How long `create`/`resume` wait for the VM to come up (`running` or `idle`) (default 300000ms). */
+  readyTimeoutMs?: number;
   /**
    * Optional Boat CLI used to delete VMs this OAuth app did not create (Boat answers
    * `403 api_key_action_forbidden` for those). Usually a `BoatProvider` built from `boat.bin`.
@@ -77,6 +81,7 @@ export class BoatApiProvider implements SandboxProvider {
   private snapshotCache: { names: string[]; at: number } | null = null;
   private readonly fetchImpl: FetchLike;
   private readonly pollIntervalMs: number;
+  private readonly readyTimeoutMs: number;
   private readonly staticApiKey?: string;
   private readonly defaultOrg?: string;
   readonly oauth?: BoatOAuthManager;
@@ -87,6 +92,7 @@ export class BoatApiProvider implements SandboxProvider {
     this.hostVisibility = opts.hostVisibility ?? "private";
     this.fetchImpl = opts.fetch ?? ((input, init) => fetch(input, init));
     this.pollIntervalMs = opts.pollIntervalMs ?? 1_500;
+    this.readyTimeoutMs = opts.readyTimeoutMs ?? 300_000;
     this.staticApiKey = opts.apiKey?.trim() || undefined;
     this.defaultOrg = opts.org?.trim() || undefined;
     this.oauth = opts.oauth;
@@ -188,7 +194,7 @@ export class BoatApiProvider implements SandboxProvider {
 
   private async waitForState(
     id: string,
-    targetStates: string[],
+    targetStates: readonly string[],
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<SandboxInfo> {
@@ -219,8 +225,9 @@ export class BoatApiProvider implements SandboxProvider {
     });
     const id = data.sandbox?.id;
     if (!id) throw new Error("Boat API POST /sandboxes returned no sandbox.id");
-    if (BoatApiProvider.normalizeState(data.sandbox?.state) !== "running") {
-      await this.waitForState(id, ["running"], 300_000);
+    // Boat reports a ready VM as `idle` (nothing busy in it) as often as `running`: both mean it is up
+    if (!isLiveSandboxState(BoatApiProvider.normalizeState(data.sandbox?.state))) {
+      await this.waitForState(id, LIVE_SANDBOX_STATES, this.readyTimeoutMs);
     }
     return id;
   }
@@ -276,7 +283,7 @@ export class BoatApiProvider implements SandboxProvider {
       }
       throw new Error(`boat-api resume failed (409 ${code}): ${msg}`);
     }
-    await this.waitForState(id, ["running"], 300_000);
+    await this.waitForState(id, LIVE_SANDBOX_STATES, this.readyTimeoutMs);
     return "resumed";
   }
 
