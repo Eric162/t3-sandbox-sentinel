@@ -105,6 +105,8 @@ describe("boat-api smoke runner", () => {
     const steps = lines.map((l) => l.replace(/^\[smoke\] /, "").split(/\s{2,}| /)[0]);
     expect(steps).toEqual(["create", "info", "exec", "sleep", "info", "resume", "exec", "delete", "confirm", "OK:"]);
     expect(lines[0]).toContain("state=idle");
+    expect(lines[2]).toContain("state=idle exit=0 smoke-ok");
+    expect(lines.find((l) => l.includes("] delete"))).toContain("state=gone (404)");
     expect(lines.some((l) => l.includes("state=stopped (no longer live)"))).toBe(true);
     expect(lines.every((l) => l === lines.at(-1) || /\(\d+ ms\)$/.test(l))).toBe(true);
     // Cleanup after success is a no-op
@@ -182,6 +184,15 @@ describe("boat-api smoke runner", () => {
     const result = await smoke.done;
     expect(result.ok).toBe(false);
     expect(p.calls.filter((c) => c.startsWith("exec"))).toHaveLength(0);
+  });
+
+  test("cleanup before create registered the VM asks a human to check by name", async () => {
+    const p = new FakeProvider();
+    p.create = () => new Promise<string>(() => {});
+    const { smoke, lines } = run(p);
+    await Bun.sleep(5);
+    expect(await smoke.cleanup()).toBe(true);
+    expect(lines.some((l) => l.includes("CHECK BY HAND in a minute for a Boat VM named smoke-boat-api-test"))).toBe(true);
   });
 });
 

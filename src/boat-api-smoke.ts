@@ -104,6 +104,7 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
   let gone = false;
   let cleanupPromise: Promise<boolean> | null = null;
   let cancelled = false;
+  let createStarted = false;
 
   const findByName = async (): Promise<string | null> => {
     const all = await provider.list();
@@ -123,7 +124,11 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
         return false;
       }
       if (!id) {
-        log(`[smoke] cleanup: no VM named ${opts.name} exists`);
+        log(`[smoke] cleanup: no VM named ${opts.name} is listed`);
+        if (createStarted) {
+          // The create request may still land after this list
+          log(`[smoke] !!! create was interrupted: CHECK BY HAND in a minute for a Boat VM named ${opts.name}`);
+        }
         return true;
       }
       sandboxId = id;
@@ -160,6 +165,12 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
   };
 
   const stateOf = async (id: string): Promise<string> => (await provider.info(id)).state;
+  /** State for the step line; a 404 reads as `gone`. */
+  const stateOrGone = (id: string): Promise<string> =>
+    stateOf(id).catch((err) => {
+      if (isNotFound(err)) return "gone (404)";
+      throw err;
+    });
 
   const requireLive = async (stepName: string, id: string): Promise<string> => {
     const state = await stateOf(id);
@@ -167,14 +178,14 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
     return state;
   };
 
-  const execSmoke = async (stepName: string, id: string): Promise<string> => {
+  const execSmoke = async (stepName: string, id: string): Promise<{ out: string; state: string }> => {
     const r = await provider.exec(id, "echo smoke-ok; uptime", 60);
     const out = r.stdout.trim().replace(/\s+/g, " ");
     if (r.exitCode !== 0) {
       throw new StepError(stepName, `exit ${r.exitCode}: ${(r.stderr.trim() || out).slice(-300)}`);
     }
     if (!r.stdout.includes("smoke-ok")) throw new StepError(stepName, `exit 0 but no "smoke-ok" in output: ${out.slice(-300)}`);
-    return out;
+    return { out, state: await stateOf(id) };
   };
 
   /** `pause` returns while Boat is still snapshotting the VM (`stopping`); a resume then fails. */
@@ -212,6 +223,7 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
       const id = await step(
         "create",
         async () => {
+          createStarted = true;
           const created = await provider.create({ name: opts.name, size: opts.size, fromSnapshot: opts.snapshot });
           sandboxId = created;
           return { id: created, state: await stateOf(created) };
@@ -220,7 +232,7 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
       ).then((v) => v.id);
 
       await step("info", () => requireLive("info", id), (s) => `state=${s}`);
-      await step("exec", () => execSmoke("exec", id), (out) => `exit=0 ${out}`);
+      await step("exec", () => execSmoke("exec", id), (v) => `state=${v.state} exit=0 ${v.out}`);
 
       if (!hasCapability(provider, "pause") || !provider.pause) {
         throw new StepError(
@@ -253,14 +265,14 @@ export function startBoatApiSmoke(provider: SandboxProvider, opts: SmokeOptions)
         (v) => `${v.result} state=${v.state}`,
       );
 
-      await step("exec (again)", () => execSmoke("exec (again)", id), (out) => `exit=0 ${out}`);
+      await step("exec (again)", () => execSmoke("exec (again)", id), (v) => `state=${v.state} exit=0 ${v.out}`);
       await step(
         "delete",
         async () => {
           await provider.delete(id);
-          return "requested";
+          return stateOrGone(id);
         },
-        (s) => s,
+        (s) => `state=${s}`,
       );
       await step("confirm gone", () => waitGone("confirm gone", id), (s) => s);
       gone = true;

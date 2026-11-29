@@ -42,7 +42,12 @@ async function main(): Promise<number> {
     fail("no Boat credentials: Sign in with Boat is not connected (no boat-oauth.json) and provider.apiKey is unset");
   }
   const provider = createSandboxProvider(config, { boatOAuth });
-  const name = smokeSandboxName(config);
+  let name: string;
+  try {
+    name = smokeSandboxName(config);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
   console.log(
     `[smoke] provider=${provider.name} auth=${boatOAuth?.isConnected() ? "oauth" : "api-key"} name=${name} size=${args.size}` +
       (args.snapshot ? ` snapshot=${args.snapshot}` : ""),
@@ -65,4 +70,5 @@ async function main(): Promise<number> {
   return result.ok && result.cleanedUp ? 0 : 1;
 }
 
-process.exitCode = await main();
+// Exit explicitly: the provider's keep-alive connections would otherwise hold the process open
+process.exit(await main());
