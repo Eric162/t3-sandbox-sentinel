@@ -8,6 +8,8 @@ import { createSentinelServer } from "./index.ts";
 import { LifecycleManager, defaultPreviewAllowedHosts } from "./lifecycle.ts";
 import { UpstreamMcpProxy, buildVmMcpServersManifest } from "./mcp-proxy.ts";
 import { BoatApiProvider } from "./providers/boat-api.ts";
+import { BoatProvider } from "./providers/boat.ts";
+import { createSandboxProvider } from "./providers/index.ts";
 import { asSandboxProvider } from "./providers/types.ts";
 import { SelfUpdater } from "./self-update.ts";
 import { StateStore } from "./state.ts";
@@ -877,5 +879,132 @@ describe("Sentinel automatic self-update (SelfUpdater)", () => {
     expect(status.ineligibleReason).toContain("feat/wip");
     const res = await updater.apply();
     expect(res.ok).toBe(false);
+  });
+});
+
+describe("BoatApiProvider delete of VMs created outside this app (403 api_key_action_forbidden)", () => {
+  const ID = "bx_legacy01";
+  const SB = `https://boat.dev/api/v1/sandboxes/${ID}`;
+
+  function setup(opts: {
+    deleteResponse: () => Response;
+    state?: string;
+    stopFails?: boolean;
+    cli?: "ok" | "fails" | "none";
+  }) {
+    const calls: string[] = [];
+    const mockFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === SB && method === "DELETE") {
+        calls.push("api-delete");
+        return opts.deleteResponse();
+      }
+      if (url === SB && method === "GET") {
+        calls.push("info");
+        return Response.json({ ok: true, sandbox: { id: ID, name: "t3s-legacy", state: opts.state ?? "running" } });
+      }
+      if (url === `${SB}/stop` && method === "POST") {
+        calls.push("stop");
+        if (opts.stopFails) return Response.json({ code: "api_key_action_forbidden", message: "nope" }, { status: 403 });
+        return Response.json({ ok: true });
+      }
+      return Response.json({ error: "unexpected", url, method }, { status: 500 });
+    };
+    const cliFallback =
+      opts.cli === "none" || opts.cli === undefined
+        ? undefined
+        : {
+            delete: async (id: string) => {
+              calls.push(`cli-delete:${id}`);
+              if (opts.cli === "fails") throw new Error("boat delete exited 1");
+            },
+          };
+    const provider = new BoatApiProvider({ apiKey: "boat_secret", fetch: mockFetch, pollIntervalMs: 1, cliFallback });
+    return { provider, calls };
+  }
+
+  const forbidden = () =>
+    Response.json(
+      { code: "api_key_action_forbidden", message: "This API key can delete only the sandboxes it created." },
+      { status: 403 },
+    );
+
+  test("403 forbidden + CLI available: stops through the API, then deletes with the CLI", async () => {
+    const { provider, calls } = setup({ deleteResponse: forbidden, cli: "ok" });
+    await provider.delete(ID);
+    expect(calls).toEqual(["api-delete", "info", "stop", `cli-delete:${ID}`]);
+  });
+
+  test("403 forbidden on an already stopped VM: skips the stop", async () => {
+    const { provider, calls } = setup({ deleteResponse: forbidden, state: "archived", cli: "ok" });
+    await provider.delete(ID);
+    expect(calls).toEqual(["api-delete", "info", `cli-delete:${ID}`]);
+  });
+
+  test("403 forbidden + no CLI: stops, then throws the original error", async () => {
+    const { provider, calls } = setup({ deleteResponse: forbidden, cli: "none" });
+    await expect(provider.delete(ID)).rejects.toThrow(
+      `Boat API DELETE /sandboxes/${ID} failed (403 api_key_action_forbidden): This API key can delete only the sandboxes it created.`,
+    );
+    expect(calls).toEqual(["api-delete", "info", "stop"]);
+  });
+
+  test("403 forbidden + stop fails: the CLI delete is still attempted", async () => {
+    const { provider, calls } = setup({ deleteResponse: forbidden, stopFails: true, cli: "ok" });
+    await provider.delete(ID);
+    expect(calls).toEqual(["api-delete", "info", "stop", `cli-delete:${ID}`]);
+  });
+
+  test("403 forbidden + CLI delete fails: throws with both errors", async () => {
+    const { provider, calls } = setup({ deleteResponse: forbidden, cli: "fails" });
+    await expect(provider.delete(ID)).rejects.toThrow(/403 api_key_action_forbidden.*Boat CLI delete fallback also failed.*exited 1/);
+    expect(calls).toEqual(["api-delete", "info", "stop", `cli-delete:${ID}`]);
+  });
+
+  test("404 is still treated as already deleted", async () => {
+    const { provider, calls } = setup({ deleteResponse: () => Response.json({ code: "not_found" }, { status: 404 }), cli: "ok" });
+    await provider.delete(ID);
+    expect(calls).toEqual(["api-delete"]);
+  });
+
+  test("other errors (403 with another code, 409, 500) throw as before without stop or CLI calls", async () => {
+    const cases: Array<[() => Response, string]> = [
+      [
+        () => Response.json({ code: "insufficient_scope", message: "missing sandbox.delete" }, { status: 403 }),
+        `Boat API DELETE /sandboxes/${ID} failed (403 insufficient_scope): missing sandbox.delete`,
+      ],
+      [
+        () => Response.json({ error: { code: "conflict", message: "busy" } }, { status: 409 }),
+        `Boat API DELETE /sandboxes/${ID} failed (409 conflict): busy`,
+      ],
+      [() => new Response("boom", { status: 500 }), `Boat API DELETE /sandboxes/${ID} failed (500): boom`],
+    ];
+    for (const [deleteResponse, message] of cases) {
+      const { provider, calls } = setup({ deleteResponse, cli: "ok" });
+      await expect(provider.delete(ID)).rejects.toThrow(message);
+      expect(calls).toEqual(["api-delete"]);
+    }
+  });
+
+  test("createSandboxProvider wires the CLI fallback only when boat.bin is an executable file", () => {
+    const dir = tempDir("t3-boat-bin-");
+    const exe = join(dir, "boat");
+    writeFileSync(exe, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const notExe = join(dir, "boat-noexec");
+    writeFileSync(notExe, "", { mode: 0o644 });
+    const make = (bin: string | undefined) =>
+      createSandboxProvider({
+        provider: { type: "boat-api", apiKey: "boat_secret" },
+        boat: { bin, hostVisibility: "private" },
+      } as unknown as SentinelConfig) as BoatApiProvider;
+
+    const withCli = make(exe).cliFallback as BoatProvider | undefined;
+    expect(withCli).toBeInstanceOf(BoatProvider);
+    expect(withCli?.bin).toBe(exe);
+    expect(make(undefined).cliFallback).toBeUndefined();
+    expect(make(join(dir, "missing")).cliFallback).toBeUndefined();
+    expect(make(notExe).cliFallback).toBeUndefined();
+    expect(make(dir).cliFallback).toBeUndefined();
   });
 });
