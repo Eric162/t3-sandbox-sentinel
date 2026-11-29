@@ -28,11 +28,26 @@ export interface BoatApiProviderOptions {
   fetch?: (input: string | URL, init?: RequestInit) => Promise<Response>;
   /** Poll interval in ms when waiting for sandbox/snapshot transitions (default 1500ms). */
   pollIntervalMs?: number;
+  /**
+   * Optional Boat CLI used to delete VMs this OAuth app did not create (Boat answers
+   * `403 api_key_action_forbidden` for those). Usually a `BoatProvider` built from `boat.bin`.
+   */
+  cliFallback?: { delete(id: string): Promise<void> };
 }
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 const REMOTE_HOME = "/home/user";
+
+class BoatApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
 function normalizeRemotePath(remotePath: string): string {
   if (remotePath === "~") return REMOTE_HOME;
@@ -65,6 +80,7 @@ export class BoatApiProvider implements SandboxProvider {
   private readonly staticApiKey?: string;
   private readonly defaultOrg?: string;
   readonly oauth?: BoatOAuthManager;
+  readonly cliFallback?: { delete(id: string): Promise<void> };
 
   constructor(opts: BoatApiProviderOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? BOAT_DEFAULT_API_BASE).replace(/\/+$/, "");
@@ -74,6 +90,7 @@ export class BoatApiProvider implements SandboxProvider {
     this.staticApiKey = opts.apiKey?.trim() || undefined;
     this.defaultOrg = opts.org?.trim() || undefined;
     this.oauth = opts.oauth;
+    this.cliFallback = opts.cliFallback;
   }
 
   /** Capabilities dynamically reflect granted OAuth scopes when authenticated via Sign in with Boat. */
@@ -159,7 +176,7 @@ export class BoatApiProvider implements SandboxProvider {
         errObj?.message ??
         (typeof errObj?.error === "object" ? errObj.error?.message : typeof errObj?.error === "string" ? errObj.error : undefined) ??
         `HTTP ${res.status}`;
-      throw new Error(`Boat API ${method} ${path} failed (${res.status}${code ? ` ${code}` : ""}): ${msg}`);
+      throw new BoatApiError(`Boat API ${method} ${path} failed (${res.status}${code ? ` ${code}` : ""}): ${msg}`, res.status, code);
     }
     return { status: res.status, data: res.data };
   }
@@ -264,11 +281,52 @@ export class BoatApiProvider implements SandboxProvider {
   }
 
   async delete(id: string): Promise<void> {
-    await this.requestJson("DELETE", `/sandboxes/${encodeURIComponent(id)}`, {
-      headers: { "X-Ascii-Confirm-Delete": id },
-      timeoutMs: 60_000,
-      allowStatuses: [404],
-    });
+    try {
+      await this.requestJson("DELETE", `/sandboxes/${encodeURIComponent(id)}`, {
+        headers: { "X-Ascii-Confirm-Delete": id },
+        timeoutMs: 60_000,
+        allowStatuses: [404],
+      });
+    } catch (err) {
+      if (!(err instanceof BoatApiError && err.status === 403 && err.code === "api_key_action_forbidden")) throw err;
+      await this.deleteForeignSandbox(id, err);
+    }
+  }
+
+  /**
+   * The OAuth token may delete only sandboxes it created (`sandbox.delete-own`), so VMs made earlier by
+   * the Boat CLI come back 403. Stop them through the API (so they stop billing), then delete with the CLI
+   * when one is configured. Throws when the VM is still there, so the caller keeps it in `pendingDeletes`.
+   */
+  private async deleteForeignSandbox(id: string, forbidden: BoatApiError): Promise<void> {
+    console.warn(`[boat-api] delete of ${id} forbidden (VM created outside this app); stopping it first`);
+    let state: string | undefined;
+    try {
+      state = (await this.info(id)).state;
+    } catch {
+      // Unknown state: try the stop anyway
+    }
+    if (state === "stopped") {
+      console.log(`[boat-api] ${id} is already stopped`);
+    } else {
+      try {
+        await this.pause(id);
+        console.log(`[boat-api] stopped ${id}`);
+      } catch (stopErr) {
+        console.warn(`[boat-api] stop of ${id} failed, still trying the CLI delete:`, stopErr);
+      }
+    }
+    if (!this.cliFallback) {
+      console.warn(`[boat-api] no Boat CLI fallback (boat.bin) configured; ${id} stays in the delete queue`);
+      throw forbidden;
+    }
+    try {
+      await this.cliFallback.delete(id);
+    } catch (cliErr) {
+      console.warn(`[boat-api] CLI delete of ${id} failed:`, cliErr);
+      throw new Error(`${forbidden.message}; Boat CLI delete fallback also failed: ${String(cliErr)}`);
+    }
+    console.log(`[boat-api] deleted ${id} with the Boat CLI`);
   }
 
   async listSnapshots(opts?: { fresh?: boolean }): Promise<string[]> {

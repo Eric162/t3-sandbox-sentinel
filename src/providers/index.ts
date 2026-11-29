@@ -1,3 +1,4 @@
+import { accessSync, constants, statSync } from "node:fs";
 import type { BoatOAuthManager } from "../boat-oauth.ts";
 import type { SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
@@ -24,6 +25,18 @@ export {
   type SandboxProvider,
 } from "./types.ts";
 
+/** True when `path` is an existing regular file the current user can execute. */
+function isExecutableFile(path: string | undefined): path is string {
+  if (!path) return false;
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Instantiate the configured sandbox backend from `sentinel.yaml`.
  * Defaults to native `BoatProvider` when `provider` is omitted (100% backwards-compatible).
@@ -46,6 +59,8 @@ export function createSandboxProvider(
       baseUrl: prov.baseUrl,
       org: prov.org,
       hostVisibility: config.boat.hostVisibility,
+      // Deletes VMs created earlier by the Boat CLI, which the OAuth token is not allowed to delete
+      cliFallback: isExecutableFile(config.boat.bin) ? new BoatProvider({ bin: config.boat.bin }) : undefined,
     });
   }
   if (prov.type === "sandbox-sdk") {
