@@ -40,7 +40,14 @@ import {
 } from "./config.ts";
 import { DEFAULT_DISPATCH_TIMEOUT_MS, HubMcpHandler, formatRpcFailure, type HubParkRequest, type HubSandboxPhase } from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
-import { isChildThreadRow, isLiveThreadRow, parkBlocker } from "./hub-park-guard.ts";
+import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
+import {
+  ASLEEP_RECORDED_COMMANDS,
+  applyThreadCommandToRow,
+  asleepRecordRefusal,
+  overlayQueuedCommands,
+  type HubQueuedCommand,
+} from "./hub-asleep-commands.ts";
 import { HubStagedAttachmentStore } from "./hub-staged-store.ts";
 import {
   CACHED_READ_STREAMS,
@@ -1122,6 +1129,10 @@ export class HubServer {
   parkCacheRetries = 5;
   /** How long a park waits for the VM to list its chats (the check before the stop). */
   parkCheckTimeoutMs = 5_000;
+  /** Sleeping VMs whose chats were all closed without a wake: deleted after `boat.archiveGraceSecs` (by sandbox id). */
+  private readonly asleepDeleteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Deliveries of a VM's queued commands (`deliverQueuedCommands`), by sandbox id. */
+  private readonly queuedDeliveries = new Map<string, Promise<void>>();
   /** How long MCP `t3_thread_send` waits for a VM's `orchestration.dispatchCommand` before checking/retrying. */
   mcpDispatchTimeoutMs = DEFAULT_DISPATCH_TIMEOUT_MS;
   private readonly parkCacheMisses = new Map<string, number>();
@@ -1371,6 +1382,7 @@ export class HubServer {
       this.restoreStagedAttachments();
       this.restorePendingLaunches();
       this.restoreHeldTurns();
+      this.restoreQueuedCommands();
       this.lifecycle.onParkedHubSandboxGone = (sandboxId) => this.expireParkedSandbox(sandboxId, "gone-remotely");
       this.lifecycle.onHubSandboxGone = (sandboxId) => this.forgetVanishedSandbox(sandboxId);
       this.lifecycle.onHubSandboxStopped = (sandboxId) => this.announceStoppedRuns(sandboxId);
@@ -1423,6 +1435,8 @@ export class HubServer {
       if (sb.phase === "destroying") continue;
       const project = this.state.getAllProjects(this.config)[sb.project];
       for (const threadId of sb.threadIds) {
+        // Archived while its VM slept (the VM has not applied it yet): it stays off the active list
+        if (archivedWhileAsleep(sb, threadId)) continue;
         let row = this.shellStore.load(threadId);
         if (row) {
           restored++;
@@ -1497,6 +1511,8 @@ export class HubServer {
     this.shellStore.flush();
     for (const timer of this.pauseRetries.values()) clearTimeout(timer);
     this.pauseRetries.clear();
+    for (const timer of this.asleepDeleteTimers.values()) clearTimeout(timer);
+    this.asleepDeleteTimers.clear();
     for (const run of this.projectCloneRuns.values()) this.stopProjectCloneTicker(run);
     for (const bridge of this.bridges.values()) {
       bridge.stop();
@@ -3134,6 +3150,7 @@ export class HubServer {
         console.log(`[hub] chat ${tid}: new message after a failed delivery; its view moves to the VM once it is sent`);
       }
       if (!pending && (await this.handleParkedThreadCommand(ws, reqId, cmdType, payload, tid))) return;
+      if (!pending && ASLEEP_RECORDED_COMMANDS.has(cmdType) && (await this.recordCommandWhileAsleep(ws, reqId, cmdType, payload, tid))) return;
       if (closes && !pending && this.threadSandboxIsGone(tid)) {
         // Its VM record is gone (or it never had one): nothing can apply the close, so the Hub drops the chat
         sendRpcExitSuccess(ws, reqId, { sequence: this.forgetOrphanThread(tid, cmdType) });
@@ -4171,6 +4188,239 @@ export class HubServer {
       return true;
     }
     return false;
+  }
+
+  // ── Archive and settle while a chat's VM sleeps ──────────────────────────────────────────────
+
+  /**
+   * Archive or settle of a chat whose VM is asleep (idle or parked): applied to the Hub's row and
+   * answered at once, queued on the sandbox record for the VM's next wake (`deliverQueuedCommands`),
+   * then the close policy runs as the watchdog's `all-archived` would, without waking the VM.
+   * False (the command wakes the VM as before) when the VM is not asleep or T3 might refuse it.
+   */
+  private async recordCommandWhileAsleep(
+    ws: ServerWebSocket<HubWsData>,
+    reqId: string | number,
+    cmdType: string,
+    payload: Record<string, unknown>,
+    threadId: string,
+  ): Promise<boolean> {
+    const asleep = () => this.parkedSandboxForThread(threadId) ?? this.idleSleepingSandboxForThread(threadId);
+    let sb = asleep();
+    if (!sb) return false;
+    const inFlightSleep = this.inFlightSleeps.get(sb.sandboxId);
+    if (inFlightSleep) {
+      // Still going to sleep: its last rows and cached history land first
+      await inFlightSleep.catch(() => {});
+      sb = asleep();
+      if (!sb || this.inFlightSleeps.has(sb.sandboxId)) return false;
+    }
+    if (cmdType === "thread.archive" && archivedWhileAsleep(sb, threadId)) {
+      // The same archive sent again (a resent request): already recorded, never worth a wake
+      sendRpcExitSuccess(ws, reqId, { sequence: this.state.ensureHub().sequence });
+      return true;
+    }
+    if (this.heldTurns.has(threadId)) return false;
+    const row = this.threadShells.get(threadId);
+    if (asleepRecordRefusal(row, payload) !== null) return false;
+
+    const now = new Date().toISOString();
+    // A settle carries the time the user settled, not the time its VM wakes
+    const queuedPayload = cmdType === "thread.settle" && typeof payload.settledAt !== "string" ? { ...payload, settledAt: now } : payload;
+    const applied = applyThreadCommandToRow(row!, queuedPayload, now);
+    // Visits and pins it kept for the wake go first, so the VM gets every command in the order sent
+    const kept = this.heldBookkeeping.get(threadId) ?? [];
+    this.heldBookkeeping.delete(threadId);
+    const entries: HubQueuedCommand[] = [...kept, queuedPayload].map((p) => ({ threadId, payload: p, queuedAt: now }));
+    const updated = this.state.updateHubSandbox(sb.sandboxId, (s) => {
+      s.queuedCommands = [...(s.queuedCommands ?? []), ...entries];
+    });
+    if (applied.location === "archive") {
+      this.deleteThreadShell(threadId);
+      this.discardReadCache(threadId);
+    } else {
+      this.setThreadShell(threadId, applied.row);
+    }
+    this.patchCachedProjectionThread(threadId, queuedPayload, now);
+    if (applied.location === "archive") {
+      // What T3 sends for an archived chat (it leaves the active list), then the archive-list row older servers sent
+      this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId });
+    }
+    const sequence = this.state.nextHubSequence();
+    this.broadcastShellItem({ kind: "thread.updated", sequence, location: applied.location, thread: this.servedShellRow(threadId, applied.row) });
+    sendRpcExitSuccess(ws, reqId, { sequence });
+    const count = updated?.queuedCommands?.length ?? entries.length;
+    const verb = cmdType === "thread.archive" ? "archived" : "settled";
+    console.log(`[hub] chat ${threadId} ${verb} while ${sb.sandboxId} sleeps: recorded without waking (${count} command${count === 1 ? "" : "s"} queued)`);
+    if (applied.location === "active" && this.liveLocalThreadSubs(threadId).length > 0) {
+      const view = this.sleepingThreadView(threadId, sb.sandboxId);
+      if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
+    }
+    // Answered already: a failing park or delete is logged, never sent as the command's failure
+    await this.closeSleepingSandboxIfDone(sb.sandboxId, `${cmdType} of ${threadId} while asleep`).catch((err) => {
+      console.warn(`[hub] could not apply the close policy to ${sb.sandboxId}: ${redactForLog(err)}`);
+    });
+    return true;
+  }
+
+  /** The chat's cached history (served while its VM sleeps) shows the recorded command too. */
+  private patchCachedProjectionThread(threadId: string, payload: Record<string, unknown>, now: string): void {
+    const cached = this.readProjectionCache(threadId);
+    const thread = cached?.thread;
+    if (!cached || !thread || typeof thread !== "object") return;
+    const applied = applyThreadCommandToRow(thread as Record<string, unknown>, payload, now);
+    this.storeProjectionCache(threadId, { ...cached, thread: applied.row });
+  }
+
+  /** The row the VM reports, with the commands still queued for its chat applied (null: archived). */
+  private withQueuedCommands(sandboxId: string, threadId: string, row: Record<string, unknown>): Record<string, unknown> | null {
+    const queued = (this.state.getHubSandbox(sandboxId)?.queuedCommands ?? []).filter((c) => c.threadId === threadId);
+    return queued.length > 0 ? overlayQueuedCommands(row, queued) : row;
+  }
+
+  /**
+   * After a command recorded while the VM sleeps: when every chat on it is done, what the watchdog's
+   * `all-archived` would do, without a wake. Settled-but-kept chats park it (`settleAction: park`);
+   * `archiveAction: stop` leaves it asleep; otherwise it is deleted after `boat.archiveGraceSecs`
+   * (an unarchive in between wakes it and keeps it), and its queued commands go with it.
+   */
+  private async closeSleepingSandboxIfDone(sandboxId: string, trigger: string): Promise<void> {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "sleeping" || this.inFlightWakes.has(sandboxId) || this.destroyingSandboxes.has(sandboxId)) return;
+    const rows = sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
+    if (vmCloseBlocker(rows, { settledIsClosed: this.config.boat.deleteWhen === "archived-or-settled" })) return;
+    if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) {
+      if (!sb.parkedAt) await this.parkHubSandbox(sandboxId, { trigger });
+      return;
+    }
+    if (this.config.boat.archiveAction === "stop") {
+      console.log(`[hub] every chat on ${sandboxId} is closed while it sleeps; it stays stopped (archiveAction: stop)`);
+      return;
+    }
+    if (this.asleepDeleteTimers.has(sandboxId)) return;
+    const graceSecs = Math.max(0, this.config.boat.archiveGraceSecs);
+    console.log(`[hub] every chat on ${sandboxId} is closed while it sleeps; deleting it in ${graceSecs}s without waking it`);
+    const timer = setTimeout(() => {
+      this.asleepDeleteTimers.delete(sandboxId);
+      void this.deleteClosedSleepingSandbox(sandboxId).catch((err) => {
+        console.warn(`[hub] could not delete closed sleeping sandbox ${sandboxId}: ${redactForLog(err)}`);
+      });
+    }, graceSecs * 1000);
+    (timer as { unref?: () => void }).unref?.();
+    this.asleepDeleteTimers.set(sandboxId, timer);
+  }
+
+  /** The grace is over: deleted only if it still sleeps and every chat on it is still done. */
+  private async deleteClosedSleepingSandbox(sandboxId: string): Promise<void> {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "sleeping" || this.inFlightWakes.has(sandboxId) || this.destroyingSandboxes.has(sandboxId)) return;
+    const rows = sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
+    if (vmCloseBlocker(rows, { settledIsClosed: this.config.boat.deleteWhen === "archived-or-settled" })) return;
+    if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) return;
+    if (this.config.boat.archiveAction === "stop") return;
+    const dropped = sb.queuedCommands?.length ?? 0;
+    console.log(`[hub] deleting closed sleeping sandbox ${sandboxId} (${sb.project}) without waking it; ${dropped} queued command(s) dropped`);
+    await this.destroyHubSandbox(sandboxId, "chat-closed-while-asleep");
+  }
+
+  private clearAsleepDelete(sandboxId: string): void {
+    const timer = this.asleepDeleteTimers.get(sandboxId);
+    if (timer) clearTimeout(timer);
+    this.asleepDeleteTimers.delete(sandboxId);
+  }
+
+  /**
+   * Sends the commands recorded while the VM slept, oldest first, each removed once sent. A transport
+   * failure (bridge down, timed out) is retried with the same `commandId` (T3 answers a command it
+   * already took from its receipt); the rest stay queued if it never gets through. A command the VM
+   * refuses is dropped and logged, and the VM's own rows then replace what the Hub recorded.
+   */
+  private deliverQueuedCommands(sandboxId: string): Promise<void> {
+    const running = this.queuedDeliveries.get(sandboxId);
+    if (running) return running;
+    if (!this.state.getHubSandbox(sandboxId)?.queuedCommands?.length) return Promise.resolve();
+    const promise = this.doDeliverQueuedCommands(sandboxId).finally(() => this.queuedDeliveries.delete(sandboxId));
+    this.queuedDeliveries.set(sandboxId, promise);
+    return promise;
+  }
+
+  private async doDeliverQueuedCommands(sandboxId: string): Promise<void> {
+    let delivered = 0;
+    let refused = 0;
+    for (;;) {
+      const sb = this.state.getHubSandbox(sandboxId);
+      const next = sb?.queuedCommands?.[0];
+      if (!sb || !next) break;
+      let outcome: "sent" | "refused" | "unreachable" = "unreachable";
+      let lastError = "unknown error";
+      for (let attempt = 0; attempt <= this.heldTurnSendRetries; attempt++) {
+        if (attempt > 0) await Bun.sleep(this.heldTurnRetryMs * 2 ** (attempt - 1));
+        try {
+          const bridge = await this.ensureBridgeOpen(sb, this.wakeBridgeTimeoutMs);
+          const exit = await bridge.callUnary(
+            "orchestration.dispatchCommand",
+            rewriteProjectIds(next.payload, sb.hubProjectId, sb.vmProjectId),
+            60_000,
+          );
+          if (exit._tag === "Success") {
+            outcome = "sent";
+            break;
+          }
+          lastError = formatRpcFailure(exit.cause);
+          if (!isHubTransportFailure(exit.cause)) {
+            outcome = "refused";
+            break;
+          }
+        } catch (err) {
+          lastError = redactForLog(err);
+        }
+      }
+      if (outcome === "unreachable") {
+        console.warn(
+          `[hub] could not send ${sb.queuedCommands!.length} queued command(s) to ${sandboxId} (${lastError}); they stay queued for its next wake`,
+        );
+        break;
+      }
+      if (outcome === "refused") {
+        refused++;
+        console.warn(`[hub] queued ${String(next.payload.type)} for ${next.threadId} was refused by ${sandboxId}: ${lastError}`);
+      } else {
+        delivered++;
+      }
+      this.state.updateHubSandbox(sandboxId, (s) => {
+        const rest = (s.queuedCommands ?? []).slice(1);
+        if (rest.length > 0) s.queuedCommands = rest;
+        else delete s.queuedCommands;
+      });
+    }
+    if (delivered + refused > 0) {
+      console.log(`[hub] delivered ${delivered} queued command(s) to ${sandboxId}${refused > 0 ? `, ${refused} refused` : ""}`);
+    }
+    if (refused > 0) {
+      // The VM did not apply what the Hub recorded: its own rows win again
+      const bridge = this.bridges.get(sandboxId);
+      const rows = bridge?.isOpen() ? await bridge.readShellThreads(this.parkCheckTimeoutMs) : null;
+      if (rows) this.handleVmShellItems(sandboxId, [{ kind: "snapshot", snapshot: { threads: rows } }]);
+    }
+  }
+
+  /**
+   * After a restart: a running VM gets what is still queued for it; a sleeping one runs the close
+   * policy again (its grace timer did not survive).
+   */
+  private restoreQueuedCommands(): void {
+    for (const sb of this.state.listHubSandboxes()) {
+      const count = sb.queuedCommands?.length ?? 0;
+      if (count === 0) continue;
+      if (sb.phase === "running") {
+        console.log(`[hub] resuming the delivery of ${count} queued command(s) to ${sb.sandboxId}, interrupted by a Hub restart`);
+        void this.deliverQueuedCommands(sb.sandboxId);
+      } else if (sb.phase === "sleeping") {
+        void this.closeSleepingSandboxIfDone(sb.sandboxId, "Hub restart with commands queued while asleep").catch((err) => {
+          console.warn(`[hub] could not apply the close policy to ${sb.sandboxId}: ${redactForLog(err)}`);
+        });
+      }
+    }
   }
 
   /**
@@ -5920,6 +6170,7 @@ export class HubServer {
     }
 
     this.clearPauseRetry(sandboxId);
+    this.clearAsleepDelete(sandboxId);
     this.emitWake({ type: "wake-start", sandboxId, threadIds: [...sb.threadIds] });
     console.log(`[hub] waking sleeping sandbox ${sandboxId} (${sb.project})`);
     let step = "resume";
@@ -6019,6 +6270,9 @@ export class HubServer {
       await this.bridges.get(sandboxId)!.waitUntilOpen(this.wakeBridgeTimeoutMs);
       step = "settings-replay";
       await this.settingsReplayDone(sandboxId);
+      // Before anything else reaches the VM (held visits, held messages): what was recorded while it slept
+      step = "queued-commands";
+      await this.deliverQueuedCommands(sandboxId);
       if (this.state.getHubSandbox(sandboxId)?.parkedAt) {
         // Only a whole wake unparks: a failed one rolls the VM back to parked
         this.state.updateHubSandbox(sandboxId, (s) => {
@@ -6037,6 +6291,10 @@ export class HubServer {
     } catch (err) {
       if (err instanceof HubWakeFailedError) throw err;
       const failure = await this.rollBackFailedWake(sandboxId, { step, resumed, newKlavSandbox, err });
+      // Its chats may all be closed by commands recorded while it slept: the grace timer the wake cleared runs again
+      if (this.state.getHubSandbox(sandboxId)?.queuedCommands?.length) {
+        void this.closeSleepingSandboxIfDone(sandboxId, "failed wake with commands queued while asleep").catch(() => {});
+      }
       throw new HubWakeFailedError(
         `Waking chat VM ${sandboxId} failed at ${failure.step} (${failure.reason}); next try after ${failure.retryAfter}`,
       );
@@ -6730,11 +6988,15 @@ export class HubServer {
         if ("resolvedRepositoryIdentityRoots" in item) continue;
         const listed = new Set<string>();
         for (const t of snap.threads ?? []) {
-          const rewritten = rewriteProjectIds(t, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
+          let rewritten = rewriteProjectIds(t, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
           const tid = String(rewritten.id ?? "");
           if (!tid) continue;
           listed.add(tid);
           if (this.skipVmShellItem(tid)) continue;
+          // Commands recorded while the VM slept and not delivered yet: the Hub's recorded state wins
+          const overlaid = this.withQueuedCommands(sandboxId, tid, rewritten);
+          if (!overlaid) continue;
+          rewritten = overlaid;
           const previous = this.threadShells.get(tid);
           this.bindThreadToSandbox(tid, sandboxId);
           this.setThreadShell(tid, rewritten);
@@ -6762,9 +7024,14 @@ export class HubServer {
           this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId: tid });
         }
       } else if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
-        const rewritten = rewriteProjectIds(item.thread, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
+        let rewritten = rewriteProjectIds(item.thread, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
         const tid = String(rewritten.id ?? "");
         if (!tid || this.skipVmShellItem(tid)) continue;
+        if (item.location !== "archive") {
+          const overlaid = this.withQueuedCommands(sandboxId, tid, rewritten);
+          if (!overlaid) continue;
+          rewritten = overlaid;
+        }
         this.bindThreadToSandbox(tid, sandboxId);
         // An archived thread leaves the active list (the merged snapshot's `threads`)
         if (item.location === "archive") this.deleteThreadShell(tid);
@@ -8361,6 +8628,11 @@ const NON_CHAT_THREAD_ID_METHODS = new Set(["peerLinks.subscribeThread", "peerLi
 export function chatThreadIdOf(tag: string, payload: unknown): string | null {
   if (NON_CHAT_THREAD_ID_METHODS.has(tag) || NON_CHAT_THREAD_ID_PREFIXES.some((p) => tag.startsWith(p))) return null;
   return extractThreadId(payload);
+}
+
+/** True when a command the Hub recorded while the VM slept archived this chat (not yet delivered). */
+function archivedWhileAsleep(sb: HubSandboxRecord, threadId: string): boolean {
+  return (sb.queuedCommands ?? []).some((c) => c.threadId === threadId && c.payload.type === "thread.archive");
 }
 
 /** A sidebar row still in the active list: not archived, not deleted, not a subagent. */
