@@ -221,6 +221,13 @@ boat:
 # Wake behavior when T3 connects to a sleeping legacy slot ("manual" | "on-connect")
 wakePolicy: manual
 
+# Optional git identity for every chat VM (`git config --global user.name/user.email`, set before T3
+# starts and baked into snapshots), so agents can commit without asking. Omit to leave git unconfigured.
+# A project's own `git:` block overrides it field by field.
+# git:
+#   userName: Your Name
+#   userEmail: you@example.com
+
 # Optional legacy fixed slots (leave empty `[]` when using Hub Mode above!)
 slots: []
 
@@ -262,6 +269,10 @@ projects:
     # klav:
     #   profiles: [northflank]
     #   ttl: 8h
+    # Optional git identity for this repo's VMs (overrides the top-level `git:` field by field):
+    # git:
+    #   userName: Your Bot
+    #   userEmail: bot@example.com
     bakeHourUtc: 4
 
   scratch:

@@ -67,6 +67,54 @@ export function resolveAutoUpsizeConfig(config: SentinelConfig, project?: Projec
   };
 }
 
+/**
+ * Git author identity set in every chat VM (`git config --global user.name/user.email`), at boot
+ * before T3 starts and in bakes so snapshots carry it. Either field may be set alone.
+ */
+export interface GitIdentityConfig {
+  userName?: string;
+  userEmail?: string;
+}
+
+/** The identity a project's VMs get: each field of `projects.<name>.git` wins over the top-level `git`. */
+export function resolveGitIdentity(config: SentinelConfig, project?: ProjectConfig): GitIdentityConfig | null {
+  const userName = project?.git?.userName ?? config.git?.userName;
+  const userEmail = project?.git?.userEmail ?? config.git?.userEmail;
+  if (!userName && !userEmail) return null;
+  return { ...(userName ? { userName } : {}), ...(userEmail ? { userEmail } : {}) };
+}
+
+const GIT_EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
+/**
+ * Validates a `git:` block (top-level, per project, or from the projects API). Values are trimmed;
+ * control characters (newlines included) are refused, `userEmail` must look like an email. A missing
+ * or empty block is `undefined`.
+ */
+export function parseGitIdentityConfig(raw: unknown, name: string): GitIdentityConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${name}" must be an object with userName and/or userEmail`);
+  }
+  const cfg = raw as Record<string, unknown>;
+  const field = (key: "userName" | "userEmail"): string | undefined => {
+    const val = cfg[key];
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== "string") throw new Error(`Config "${name}.${key}" must be a string`);
+    const s = val.trim();
+    if (!s) return undefined;
+    if (/[\x00-\x1f\x7f]/.test(s)) throw new Error(`Config "${name}.${key}" must not contain newlines or control characters`);
+    return s;
+  };
+  const userName = field("userName");
+  const userEmail = field("userEmail");
+  if (userEmail !== undefined && !GIT_EMAIL_RE.test(userEmail)) {
+    throw new Error(`Config "${name}.userEmail" must be an email address, got ${JSON.stringify(userEmail)}`);
+  }
+  if (!userName && !userEmail) return undefined;
+  return { ...(userName ? { userName } : {}), ...(userEmail ? { userEmail } : {}) };
+}
+
 export interface ProjectKlavConfig {
   /** For `klav.mode: "proxy"` (ADR 0036 §4): proxy profiles granted to the sandbox (e.g. ["northflank", "github"]). */
   profiles?: string[];
@@ -142,6 +190,8 @@ export interface ProjectConfig {
    * T3 starts, discarding what the snapshot's bake left. Resumed VMs are never touched.
    */
   syncToRemoteOnStart?: boolean;
+  /** Overrides the top-level `git` identity for this project's VMs (field by field). */
+  git?: GitIdentityConfig;
 }
 
 export interface InjectFileConfig {
@@ -400,6 +450,8 @@ export interface SentinelConfig {
    * - "on-connect": transparently wakes the VM on incoming WS/HTTP connection and proxies once ready
    */
   wakePolicy: "manual" | "on-connect";
+  /** Optional git author identity for every chat VM; `projects.<name>.git` overrides it. */
+  git?: GitIdentityConfig;
   slots: SlotConfig[];
   projects: Record<string, ProjectConfig>;
 }
@@ -722,6 +774,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   }
 
   const wakePolicy = parsed.wakePolicy === "on-connect" ? "on-connect" : "manual";
+  const git = parseGitIdentityConfig(parsed.git, "git");
 
   const slots = Array.isArray(parsed.slots) ? parsed.slots : [];
   if (slots.length === 0 && !hub) {
@@ -754,6 +807,9 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       throw new Error(`Project "${key}": \`syncToRemoteOnStart\` must be true or false`);
     }
     validateAutoUpsizeConfig(proj.autoUpsize, `projects.${key}.autoUpsize`);
+    const projectGit = parseGitIdentityConfig(proj.git, `projects.${key}.git`);
+    if (projectGit) proj.git = projectGit;
+    else delete proj.git;
     if (proj.klav && !klav) {
       throw new Error(`Project "${key}" configures \`klav\`, but top-level \`klav\` config is missing`);
     }
@@ -777,6 +833,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     selfUpdate,
     security,
     wakePolicy,
+    ...(git ? { git } : {}),
     slots,
     projects,
   };

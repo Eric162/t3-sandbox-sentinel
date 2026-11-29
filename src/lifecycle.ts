@@ -9,7 +9,7 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/types.ts";
-import type { ProjectConfig, ResolvedAutoUpsizeConfig, SentinelConfig } from "./config.ts";
+import { resolveGitIdentity, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
 import type { KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
 import {
@@ -868,8 +868,10 @@ export class LifecycleManager {
       // Verification itself can take up to ~180s (Antigravity validation alone up to 90s)
       const bakeProvisionTimeout = hasProviderWork ? (isBase ? 1200 : 600) : 300;
       // Ensure zero ephemeral Klav keys ever leak into a golden snapshot, then run provision-base.sh
+      // The snapshot carries the git identity (base: top-level `git`; project: its override wins)
+      const setGitIdentity = gitIdentityScript(resolveGitIdentity(this.config, project));
       const out = await execOk(
-        `rm -rf ~/.config/klav/agents && ${bakeEnv.join(" ")} bash ~/.t3-sentinel/provision-base.sh`,
+        `rm -rf ~/.config/klav/agents && ${setGitIdentity ? `${setGitIdentity} && ` : ""}${bakeEnv.join(" ")} bash ~/.t3-sentinel/provision-base.sh`,
         bakeProvisionTimeout,
       );
       const parsed = lastJsonLine<{
@@ -1317,7 +1319,13 @@ export class LifecycleManager {
 
     // Runtime installs at boot can take minutes (Antigravity validation alone up to 90s)
     const provisionTimeout = bootAcpAgents.length > 0 || bootProviders.length > 0 ? 900 : 300;
-    const out = await this.boat.execOk(sandboxId, `${envVars.join(" ")} bash ~/.t3-sentinel/provision-base.sh`, provisionTimeout);
+    // The git identity goes in first, in the same exec, so T3 and its agents start with it
+    const setGitIdentity = gitIdentityScript(resolveGitIdentity(this.config, project));
+    const out = await this.boat.execOk(
+      sandboxId,
+      `${setGitIdentity ? `${setGitIdentity} && ` : ""}${envVars.join(" ")} bash ~/.t3-sentinel/provision-base.sh`,
+      provisionTimeout,
+    );
     const parsed = lastJsonLine<{
       descriptor?: Record<string, unknown>;
       authSession?: Record<string, unknown>;
@@ -1650,6 +1658,20 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Shell prefix that sets the VM user's global git identity (`git` config), or `null` when none is
+ * configured. One self-contained group that always succeeds (a VM without `git` boots without an
+ * identity), so chaining it with `&&` never changes how the commands around it fail.
+ */
+export function gitIdentityScript(identity: GitIdentityConfig | null): string | null {
+  if (!identity) return null;
+  const cmds: string[] = [];
+  if (identity.userName) cmds.push(`git config --global user.name ${shellQuote(identity.userName)}`);
+  if (identity.userEmail) cmds.push(`git config --global user.email ${shellQuote(identity.userEmail)}`);
+  if (cmds.length === 0) return null;
+  return `{ { ${cmds.join(" && ")}; } || echo "[provision] could not set the git identity" >&2; }`;
 }
 
 /**

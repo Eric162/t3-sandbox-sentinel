@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { SlotAuth, hashToken } from "./auth.ts";
 import type { BoatClient, BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
-import { expandEnvPlaceholders, loadConfig, type ProjectConfig, type SentinelConfig } from "./config.ts";
+import { expandEnvPlaceholders, loadConfig, resolveGitIdentity, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import {
   forwarderProbeScript,
@@ -18,7 +18,7 @@ import {
   type KlavClient,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
-import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
+import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
 import { formatRpcFailure } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
@@ -426,6 +426,131 @@ describe("config & auth primitives", () => {
         "hub.maxParkedSandboxes",
       );
     }
+  });
+});
+
+describe("git identity in chat VMs (git / projects.<name>.git)", () => {
+  function writeGitConfig(body: string): string {
+    const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-git-cfg-"));
+    tempDirs.push(dir);
+    const path = join(dir, "sentinel.yaml");
+    writeFileSync(path, `domain: example.com\ncontrolSecret: s\nstateDir: ${dir}\nslots: [{ name: boat-1 }]\n${body}`);
+    return path;
+  }
+  const project = (extra = "") => `projects:\n  app:\n    snapshot: env-app\n    workdir: /home/user/app\n${extra}`;
+
+  test("loadConfig parses the global identity and a per-project override; unset stays absent", () => {
+    const unset = loadConfig(writeGitConfig(project()));
+    expect(unset.git).toBeUndefined();
+    expect(unset.projects.app!.git).toBeUndefined();
+    expect(resolveGitIdentity(unset, unset.projects.app)).toBeNull();
+    expect(loadConfig(writeGitConfig("git: {}\n")).git).toBeUndefined();
+
+    const cfg = loadConfig(
+      writeGitConfig(
+        `git:\n  userName: "  Ada Lovelace  "\n  userEmail: ada@example.com\n${project("    git:\n      userEmail: bot@example.org\n")}`,
+      ),
+    );
+    expect(cfg.git).toEqual({ userName: "Ada Lovelace", userEmail: "ada@example.com" });
+    expect(cfg.projects.app!.git).toEqual({ userEmail: "bot@example.org" });
+    // The project wins field by field
+    expect(resolveGitIdentity(cfg, cfg.projects.app)).toEqual({ userName: "Ada Lovelace", userEmail: "bot@example.org" });
+    expect(resolveGitIdentity(cfg)).toEqual({ userName: "Ada Lovelace", userEmail: "ada@example.com" });
+
+    const projectOnly = loadConfig(writeGitConfig(project("    git:\n      userName: Bot\n")));
+    expect(projectOnly.git).toBeUndefined();
+    expect(resolveGitIdentity(projectOnly, projectOnly.projects.app)).toEqual({ userName: "Bot" });
+    expect(resolveGitIdentity(projectOnly)).toBeNull();
+  });
+
+  test("loadConfig rejects control characters, non-strings and an address that is not an email", () => {
+    expect(() => loadConfig(writeGitConfig('git:\n  userName: "Ada\\nEvil"\n'))).toThrow("git.userName");
+    expect(() => loadConfig(writeGitConfig('git:\n  userEmail: "ada@exa\\tmple.com"\n'))).toThrow("git.userEmail");
+    expect(() => loadConfig(writeGitConfig("git:\n  userName: 42\n"))).toThrow("git.userName");
+    expect(() => loadConfig(writeGitConfig("git: Ada\n"))).toThrow('"git"');
+    for (const bad of ["ada", "ada@", "@example.com", "ada@example", "a da@example.com", "<ada@example.com>"]) {
+      expect(() => loadConfig(writeGitConfig(`git:\n  userEmail: "${bad}"\n`))).toThrow("git.userEmail");
+    }
+    expect(() => loadConfig(writeGitConfig(project('    git:\n      userEmail: "nope"\n')))).toThrow("projects.app.git.userEmail");
+  });
+
+  test("projects added through the API keep a validated override", () => {
+    const { project: withGit } = buildAutoProjectConfig({ repo: "acme/app", git: { userName: " Bot ", userEmail: "bot@example.com" } });
+    expect(withGit.git).toEqual({ userName: "Bot", userEmail: "bot@example.com" });
+    expect(buildAutoProjectConfig({ repo: "acme/app" }).project.git).toBeUndefined();
+    expect(() => buildAutoProjectConfig({ repo: "acme/app", git: { userEmail: "x\ny@example.com" } })).toThrow("git.userEmail");
+  });
+
+  test("the generated command quotes names with spaces and apostrophes, and sets exactly those values", () => {
+    expect(gitIdentityScript(null)).toBeNull();
+    const script = gitIdentityScript({ userName: "Seán O'Brien", userEmail: "sean@example.com" })!;
+    expect(script).toContain(`git config --global user.name 'Seán O'\\''Brien'`);
+    expect(script).toContain(`git config --global user.email 'sean@example.com'`);
+    expect(gitIdentityScript({ userEmail: "sean@example.com" })).not.toContain("user.name");
+    // Chained with `&&`, a failing command before it still fails the whole line (the bake's Klav wipe)
+    const chained = Bun.spawnSync(["bash", "-c", `false && ${script} && echo ran`], {
+      env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent" },
+    });
+    expect(chained.stdout.toString()).not.toContain("ran");
+    // A VM without git still boots: the identity step never fails what follows
+    const noGit = Bun.spawnSync(["bash", "-c", `${script.replace(/git config/g, "false")} && echo ran`]);
+    expect(noGit.stdout.toString().trim()).toBe("ran");
+
+    // Run it against a throwaway HOME: git reads back exactly the configured values
+    const home = mkdtempSync(join(tmpdir(), "t3-sentinel-git-home-"));
+    tempDirs.push(home);
+    const env = { PATH: process.env.PATH ?? "", HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
+    const run = Bun.spawnSync(["bash", "-c", `set -e; ${script} && echo done`], { env });
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout.toString().trim()).toBe("done");
+    const read = (key: string) => Bun.spawnSync(["git", "config", "--global", key], { env }).stdout.toString().trim();
+    expect(read("user.name")).toBe("Seán O'Brien");
+    expect(read("user.email")).toBe("sean@example.com");
+  });
+
+  test("chat boots set the identity before provision-base.sh only when configured; bakes carry it into snapshots", async () => {
+    const vm = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return Response.json({ projects: [{ id: "vm-p1", title: "my-app", workspaceRoot: "/home/user/my-app" }], threads: [] });
+      },
+    });
+    cleanups.push(() => vm.stop(true));
+
+    const run = async (git: SentinelConfig["git"], projectGit?: ProjectConfig["git"]) => {
+      const config = makeTestConfig();
+      if (git) config.git = git;
+      if (projectGit) config.projects["my-app"]!.git = projectGit;
+      const state = new StateStore(config.stateDir, config);
+      const boat = new MockBoat();
+      boat.snapshots.add("env-my-app");
+      boat.upstreamBaseUrl = `http://127.0.0.1:${vm.port}`;
+      const lifecycle = new LifecycleManager(config, state, boat);
+      await lifecycle.spawn("my-app", { slot: "boat-1" });
+      const boot = boat.execScripts.find((s) => s.includes(RUN_PROVISION))!;
+      await lifecycle.bake("base");
+      const baseBake = boat.execScripts.filter((s) => s.includes("BAKE_CLEAN=1")).at(-1)!;
+      await lifecycle.bake("my-app");
+      const projectBake = boat.execScripts.filter((s) => s.includes("BAKE_CLEAN=1")).at(-1)!;
+      return { boot, baseBake, projectBake };
+    };
+
+    const unset = await run(undefined);
+    for (const script of [unset.boot, unset.baseBake, unset.projectBake]) expect(script).not.toContain("git config");
+
+    const global = { userName: "Ada O'Hara", userEmail: "ada@example.com" };
+    const quotedName = `git config --global user.name 'Ada O'\\''Hara'`;
+    const configured = await run(global, { userEmail: "bot@example.org" });
+    // Boot: in the same exec, before T3 starts; the project's override wins field by field
+    expect(configured.boot).toContain(quotedName);
+    expect(configured.boot).toContain(`git config --global user.email 'bot@example.org'`);
+    expect(configured.boot.indexOf("git config")).toBeLessThan(configured.boot.indexOf("T3_VERSION="));
+    // Base bake: the global identity; project bake: with the project's override
+    expect(configured.baseBake).toContain(quotedName);
+    expect(configured.baseBake).toContain(`git config --global user.email 'ada@example.com'`);
+    expect(configured.projectBake).toContain(`git config --global user.email 'bot@example.org'`);
+    expect(configured.projectBake.indexOf("git config")).toBeLessThan(configured.projectBake.indexOf("provision-base.sh"));
   });
 });
 
