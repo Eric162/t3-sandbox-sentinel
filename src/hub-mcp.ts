@@ -2815,16 +2815,23 @@ export class HubMcpHandler {
         const shell = this.bridge.getThreadShell(threadId);
         const shellRunId = typeof shell?.latestRunId === "string" ? shell.latestRunId : null;
         const shellStatus = shell ? normalizeThreadStatus(shell) : "idle";
-        const finalStatus = TERMINAL_RUN_STATUSES.has(shellStatus) || shellStatus === "idle" ? shellStatus : "interrupted";
-        return {
-          threadId,
-          runId: shellRunId,
-          status: finalStatus,
-          timedOut: false,
-          ...(untilDelegated && shellRunId && finalStatus !== "idle"
-            ? { resultRun: { runId: shellRunId, status: finalStatus } }
-            : {}),
-        };
+        if (shellStatus === "preparing") {
+          // The Hub serves a stopped chat preparing only while it starts a turn on it once the VM is up
+          // (a message it holds on its way): wait for that. A failed wake ends it, and the next pass returns.
+          lastStatus = "preparing";
+          lastRunId = shellRunId;
+        } else {
+          const finalStatus = TERMINAL_RUN_STATUSES.has(shellStatus) || shellStatus === "idle" ? shellStatus : "interrupted";
+          return {
+            threadId,
+            runId: shellRunId,
+            status: finalStatus,
+            timedOut: false,
+            ...(untilDelegated && shellRunId && finalStatus !== "idle"
+              ? { resultRun: { runId: shellRunId, status: finalStatus } }
+              : {}),
+          };
+        }
       } else {
         // 4. Destroyed or missing thread
         throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
