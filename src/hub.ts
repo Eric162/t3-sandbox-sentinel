@@ -115,6 +115,8 @@ import {
   wasStoppedMidRun,
   withHeldTurns,
   withStatusNotice,
+  withPreparingRunProjection,
+  withPreparingShell,
   withStoppedRunProjection,
   withStoppedRunShell,
   type HeldTurn,
@@ -1078,7 +1080,14 @@ export class HubServer {
   private readonly inFlightWakes = new Map<string, Promise<HubSandboxRecord>>();
   private readonly inFlightSleeps = new Map<string, Promise<void>>();
   private readonly inFlightUpsizes = new Map<string, Promise<UpsizeResult>>();
-  private readonly upsizeProgress = new Map<string, { fromSize: string; toSize: string; trigger: string }>();
+  /**
+   * Upsizes under way, by sandbox. `continueThreadIds`: the chats the Hub will continue once the VM is
+   * up (served `preparing` meanwhile); one leaves when its continue was sent, refused or stopped.
+   */
+  private readonly upsizeProgress = new Map<
+    string,
+    { fromSize: string; toSize: string; trigger: string; continueThreadIds: Set<string> }
+  >();
   private readonly wakeListeners = new Set<HubWakeListener>();
   /** Pause retries for VMs a failed wake left running. */
   private readonly pauseRetries = new Map<string, ReturnType<typeof setTimeout>>();
@@ -3141,6 +3150,10 @@ export class HubServer {
         this.applyHeldQueueCommand(ws, reqId, cmdType, payload, tid);
         return;
       }
+      if (!pending && cmdType === "run.interrupt" && this.cancelUpsizeContinue(tid)) {
+        sendRpcExitSuccess(ws, reqId, { sequence: this.state.ensureHub().sequence });
+        return;
+      }
       if (!pending && this.holdTurnWhileWaking(ws, reqId, payload, tid)) return;
       if (!pending && TURN_COMMANDS.has(cmdType) && this.heldTurns.get(tid)?.failedDelivery) {
         // The user's next message after a failed delivery: the failed rows go, the message goes to the
@@ -3721,6 +3734,8 @@ export class HubServer {
     console.log(`[hub] chat ${threadId}: message held as queued (${queued} queued) while ${sb.sandboxId} wakes`);
     if (!delivering) void this.deliverHeldTurns(threadId);
     this.pushHeldTurnsView(threadId);
+    // Working until the VM takes it (see `servedShellRow`), not wherever its old run left it
+    this.broadcastServedRow(threadId);
     return true;
   }
 
@@ -3860,6 +3875,7 @@ export class HubServer {
     const count = turns.filter((t) => t.status === "failed").length;
     console.warn(`[hub] chat ${threadId}: ${count} held message(s) failed, ${sb.sandboxId} did not take them: ${reason}`);
     this.pushHeldTurnsView(threadId);
+    this.broadcastServedRow(threadId);
   }
 
   /** Replaces a chat's cached projection with its up VM's current one; kept as it was if the VM cannot answer. */
@@ -3888,6 +3904,7 @@ export class HubServer {
     this.persistHeldTurns(failed);
     console.warn(`[hub] chat ${threadId}: held messages failed, its VM could not wake: ${reason}`);
     this.pushHeldTurnsView(threadId);
+    this.broadcastServedRow(threadId);
   }
 
   /**
@@ -4793,10 +4810,43 @@ export class HubServer {
    * its own (not a sub-thread of another chat on the same VM).
    */
   private servedShellRow(threadId: string, row: Record<string, unknown>): Record<string, unknown> {
-    const base = this.vmIsStopped(threadId) && wasStoppedMidRun(row) ? withStoppedRunShell(row) : row;
+    let base = this.vmIsStopped(threadId) && wasStoppedMidRun(row) ? withStoppedRunShell(row) : row;
+    // A turn starts as soon as the VM is up (also in the window after it is, before the VM takes it):
+    // shown preparing, so T3 keeps the chat in Working instead of moving it to the top as an ended run
+    if (!isLiveThreadRow(base)) {
+      const resumes = this.resumesOnWake(threadId);
+      if (resumes) base = withPreparingShell(base, resumes.runId);
+    }
     if (base.delegatedFrom !== undefined) return base;
     const delegatedFrom = this.state.getHub()?.threadLinkOrigins?.[threadId]?.delegatedFrom;
     return delegatedFrom ? { ...base, delegatedFrom } : base;
+  }
+
+  /**
+   * Whether the Hub starts a turn on the chat as soon as its VM is up: an upsize continues it, or the
+   * Hub holds a message for it that is on its way (not one a failed wake or delivery left failed).
+   * `runId`: the held message's run, for a chat that never ran.
+   */
+  private resumesOnWake(threadId: string): { runId: string | null } | null {
+    const sbId = this.threadToSandbox.get(threadId);
+    if (sbId && this.upsizeProgress.get(sbId)?.continueThreadIds.has(threadId)) return { runId: null };
+    const held = this.heldTurns.get(threadId);
+    if (!held || held.failedDelivery) return null;
+    const turn = held.turns.find((t) => t.status === "queued" || t.status === "sent");
+    return turn ? { runId: turn.runId } : null;
+  }
+
+  /** The chat's sidebar row as served now, to every client and MCP waiter (after what `servedShellRow` shows changed). */
+  private broadcastServedRow(threadId: string): void {
+    this.mcp.notifyThreadChanged(threadId);
+    const row = this.threadShells.get(threadId);
+    if (!row || row.archivedAt != null || row.deletedAt != null) return;
+    this.broadcastShellItem({
+      kind: "thread.updated",
+      sequence: this.state.nextHubSequence(),
+      location: "active",
+      thread: this.servedShellRow(threadId, row),
+    });
   }
 
   /** After a VM stopped: chats it stopped mid-run are shown ended, in the sidebar and in open views. */
@@ -4806,13 +4856,9 @@ export class HubServer {
     for (const threadId of sb.threadIds) {
       const row = this.threadShells.get(threadId);
       if (!row || !wasStoppedMidRun(row)) continue;
-      console.log(`[hub] chat ${threadId} was mid-run when ${sandboxId} stopped; shown interrupted until its VM wakes`);
-      this.broadcastShellItem({
-        kind: "thread.updated",
-        sequence: this.state.nextHubSequence(),
-        location: "active",
-        thread: this.servedShellRow(threadId, row),
-      });
+      const shown = this.servedShellRow(threadId, row);
+      console.log(`[hub] chat ${threadId} was mid-run when ${sandboxId} stopped; shown ${shown.status} until its VM wakes`);
+      this.broadcastShellItem({ kind: "thread.updated", sequence: this.state.nextHubSequence(), location: "active", thread: shown });
       this.pushHeldTurnsView(threadId);
       this.mcp.notifyThreadChanged(threadId);
     }
@@ -4823,8 +4869,12 @@ export class HubServer {
     const shell = this.threadShells.get(threadId);
     let base = cached ?? (shell ? projectionFromShell(shell) : null);
     if (!base) return null;
-    // Beneath the held messages: their queued runs are the Hub's own
-    if (this.vmIsStopped(threadId) && wasStoppedMidRun(shell)) base = withStoppedRunProjection(base);
+    // Beneath the held messages: their queued runs are the Hub's own. A run an upsize continues shows
+    // preparing, as its sidebar row (`servedShellRow`)
+    if (this.vmIsStopped(threadId) && wasStoppedMidRun(shell)) {
+      const continues = this.upsizeProgress.get(sandboxId)?.continueThreadIds.has(threadId);
+      base = continues ? withPreparingRunProjection(base) : withStoppedRunProjection(base);
+    }
     const held = this.heldTurns.get(threadId);
     if (held) base = withHeldTurns(base, threadId, held.turns);
     const notice: StatusNotice =
@@ -6645,6 +6695,23 @@ export class HubServer {
   }
 
   /**
+   * Stop (`run.interrupt`) on a chat an upsize in progress will continue: it is not continued, and
+   * shows the run the upsize ended. False when no upsize continues it (the command goes on as before).
+   */
+  private cancelUpsizeContinue(threadId: string): boolean {
+    const sbId = this.threadToSandbox.get(threadId);
+    const continues = sbId ? this.upsizeProgress.get(sbId)?.continueThreadIds : undefined;
+    if (!sbId || !continues?.delete(threadId)) return false;
+    console.log(`[hub] chat ${threadId} stopped while ${sbId} scales: it will not be continued`);
+    this.broadcastServedRow(threadId);
+    if (this.liveLocalThreadSubs(threadId).length > 0) {
+      const view = this.sleepingThreadView(threadId, sbId);
+      if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
+    }
+    return true;
+  }
+
+  /**
    * Resize one Hub sandbox in place: pause it with its whole disk, adopt the target size in Hub state,
    * resume the same sandbox, then (optionally) restart chats whose run the pause interrupted.
    * Single-flight per sandbox: simultaneous watchdog reports or API requests join the same resize.
@@ -6681,8 +6748,12 @@ export class HubServer {
 
     // Capture before the stop rewrites live rows to their interrupted projection.
     const interruptedTopLevelThreadIds = this.interruptedTopLevelThreadIds(initial);
-    this.upsizeProgress.set(sandboxId, { fromSize: initial.size, toSize: targetSize, trigger: opts.trigger });
+    const continueThreadIds = new Set(opts.autoContinue !== false ? interruptedTopLevelThreadIds : []);
+    this.upsizeProgress.set(sandboxId, { fromSize: initial.size, toSize: targetSize, trigger: opts.trigger, continueThreadIds });
     this.pushSleepingSandboxViews(sandboxId);
+    // A VM already asleep showed them interrupted: they move back to Working now (a running VM's
+    // stop announces them, `announceStoppedRuns`)
+    if (initial.phase === "sleeping") for (const threadId of continueThreadIds) this.broadcastServedRow(threadId);
 
     try {
       const initialScaleReason = `Scaling VM from ${initial.size} to ${targetSize} (${opts.trigger})`;
@@ -6703,7 +6774,7 @@ export class HubServer {
       const scaleReason = `Scaling VM from ${previousSize} to ${targetSize} (${opts.trigger})`;
       const progress = this.upsizeProgress.get(sandboxId);
       if (progress && progress.fromSize !== previousSize) {
-        this.upsizeProgress.set(sandboxId, { fromSize: previousSize, toSize: targetSize, trigger: opts.trigger });
+        this.upsizeProgress.set(sandboxId, { ...progress, fromSize: previousSize });
       }
       this.state.updateHubSandbox(sandboxId, (s) => {
         if (s.phase === "sleeping") s.sleepReason = scaleReason;
@@ -6741,8 +6812,11 @@ export class HubServer {
       if (opts.autoContinue !== false && interruptedTopLevelThreadIds.length > 0) {
         const bridge = await this.ensureBridgeOpen(woken, this.wakeBridgeTimeoutMs);
         for (const threadId of interruptedTopLevelThreadIds) {
+          // Stopped by the person while the VM scaled (`cancelUpsizeContinue`)
+          if (!continueThreadIds.has(threadId)) continue;
           const commandId = `cmd_upsize_continue_${sandboxId}_${threadId}_${upsizedAt}`;
           const messageId = `msg_upsize_continue_${sandboxId}_${threadId}_${upsizedAt}`;
+          let sent = false;
           const command = {
             type: "message.dispatch",
             commandId,
@@ -6762,6 +6836,7 @@ export class HubServer {
             const exit = await bridge.callUnary("orchestration.dispatchCommand", command, 60_000);
             if (exit._tag === "Success") {
               continuedThreadIds.push(threadId);
+              sent = true;
             } else {
               const reason = formatRpcFailure(exit.cause);
               continueErrors[threadId] = reason;
@@ -6772,6 +6847,10 @@ export class HubServer {
             continueErrors[threadId] = reason;
             console.warn(`[hub] auto-continue dispatch failed for thread ${threadId} on ${sandboxId}: ${reason}`);
           }
+          continueThreadIds.delete(threadId);
+          // Refused: shown as the VM shows it (its run ended) right away. Sent: the VM's own row (its new
+          // run) follows, so the Hub sends none (it would briefly show the ended run)
+          if (!sent) this.broadcastServedRow(threadId);
         }
       }
 
@@ -6789,6 +6868,8 @@ export class HubServer {
       // stopped mid-run projection in between and report a premature `interrupted`.
       this.upsizeProgress.delete(sandboxId);
       this.pushSleepingSandboxViews(sandboxId);
+      // Not continued (the upsize failed or stopped early): the chats it showed preparing show their ended run again
+      for (const threadId of continueThreadIds) this.broadcastServedRow(threadId);
     }
   }
 

@@ -461,11 +461,40 @@ export function withStoppedRunShell(row: Record<string, unknown>): Record<string
 }
 
 /**
+ * A chat's row while the Hub will start a turn on it as soon as its VM is up (it continues it after
+ * an upsize, or delivers the message it holds): `preparing`, as a new chat's placeholder, so T3 keeps
+ * it in Working instead of moving it to the top as an ended run. The stopped run is not active (no
+ * `activeRunId`, so nothing offers to steer or stop it), and no dead background work holds it idle.
+ * `runId` stands in as the latest run when the chat never ran.
+ */
+export function withPreparingShell(row: Record<string, unknown>, runId: string | null = null): Record<string, unknown> {
+  return {
+    ...withStoppedRunShell(row),
+    status: "preparing",
+    activityRunStatus: "preparing",
+    ...(row.latestRunId == null && runId ? { latestRunId: runId } : {}),
+  };
+}
+
+/**
  * The projection with the runs under way ended `interrupted` (their unfinished items too) and no
  * background work on its provider threads, so the app shows the turn over (and sends a new message
  * instead of waiting on it). Queued runs are kept.
  */
 export function withStoppedRunProjection(projection: Record<string, unknown>): Record<string, unknown> {
+  return withRunsInProgressAs(projection, "interrupted");
+}
+
+/**
+ * The projection of a chat the Hub continues once its VM is up (after an upsize): as
+ * `withStoppedRunProjection`, but the run under way shows `preparing`, so the open chat agrees with
+ * its sidebar row (`withPreparingShell`). Its unfinished items still end: their processes are gone.
+ */
+export function withPreparingRunProjection(projection: Record<string, unknown>): Record<string, unknown> {
+  return withRunsInProgressAs(projection, "preparing");
+}
+
+function withRunsInProgressAs(projection: Record<string, unknown>, runStatus: "interrupted" | "preparing"): Record<string, unknown> {
   const runs = (projection.runs as Array<Record<string, unknown>> | undefined) ?? [];
   const ended = new Set(runs.filter((r) => RUN_IN_PROGRESS.has(String(r.status))).map((r) => r.id));
   const endItem = (item: Record<string, unknown>) =>
@@ -474,7 +503,7 @@ export function withStoppedRunProjection(projection: Record<string, unknown>): R
   const providerThreads = (projection.providerThreads as Array<Record<string, unknown>> | undefined) ?? [];
   return {
     ...projection,
-    runs: runs.map((r) => (ended.has(r.id) ? { ...r, status: "interrupted" } : r)),
+    runs: runs.map((r) => (ended.has(r.id) ? { ...r, status: runStatus } : r)),
     turnItems: ((projection.turnItems as Array<Record<string, unknown>> | undefined) ?? []).map(endItem),
     visibleTurnItems: visible.map((row) =>
       row.item && typeof row.item === "object" ? { ...row, item: endItem(row.item as Record<string, unknown>) } : row,

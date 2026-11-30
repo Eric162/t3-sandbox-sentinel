@@ -394,6 +394,8 @@ class MiniBoatClient {
 
 function startFakeVm() {
   const dispatches: Array<Record<string, unknown>> = [];
+  /** While set, a `message.dispatch` is answered only once it resolves (the VM is slow to take it). */
+  const ctl: { dispatchGate: Promise<void> | null } = { dispatchGate: null };
   const failDispatches = new Set<string>();
   const threads: Array<Record<string, unknown>> = [];
   const server = Bun.serve({
@@ -406,7 +408,7 @@ function startFakeVm() {
       return Response.json({ ok: true });
     },
     websocket: {
-      message(ws, raw) {
+      async message(ws, raw) {
         const frame = JSON.parse(String(raw)) as { _tag?: string; id?: string | number; tag?: string; payload?: Record<string, unknown> };
         if (frame._tag === "Ping") {
           ws.send(JSON.stringify({ _tag: "Pong" }));
@@ -436,6 +438,7 @@ function startFakeVm() {
         }
         if (frame.tag === "orchestration.dispatchCommand" && frame.payload?.type === "message.dispatch") {
           dispatches.push(frame.payload);
+          if (ctl.dispatchGate) await ctl.dispatchGate;
           if (failDispatches.has(String(frame.payload.threadId))) {
             ws.send(JSON.stringify({
               _tag: "Exit",
@@ -452,7 +455,7 @@ function startFakeVm() {
     },
   });
   cleanups.push(() => server.stop(true));
-  return { server, url: `http://127.0.0.1:${server.port}`, dispatches, failDispatches };
+  return { server, url: `http://127.0.0.1:${server.port}`, dispatches, failDispatches, ctl, threads };
 }
 
 function threadRow(threadId: string, projectId: string, live: boolean, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -539,6 +542,230 @@ const overloaded = (sandboxId = "sb-1") => ({
   sandboxId,
   event: "overloaded" as const,
   detail: { reason: "oom-kill", oomKillsDelta: 1 },
+});
+
+type HubInternals = {
+  threadShells: Map<string, Record<string, unknown>>;
+  servedShellRow(threadId: string, row: Record<string, unknown>): Record<string, unknown>;
+  sleepingThreadView(threadId: string, sandboxId: string): Record<string, unknown> | null;
+  storeProjectionCache(threadId: string, projection: Record<string, unknown>): void;
+  broadcastShellItem(item: Record<string, unknown>): void;
+};
+const internals = (handle: SentinelServerHandle) => handle.hub as unknown as HubInternals;
+/** The chat's sidebar row as the Hub serves it now. */
+const served = (handle: SentinelServerHandle, threadId: string) => {
+  const hub = internals(handle);
+  return hub.servedShellRow(threadId, hub.threadShells.get(threadId)!);
+};
+/** Records the sidebar rows the Hub broadcasts; returns those of one chat, oldest first. */
+function captureBroadcastRows(handle: SentinelServerHandle) {
+  const hub = internals(handle);
+  const items: Array<Record<string, unknown>> = [];
+  const broadcast = hub.broadcastShellItem.bind(hub);
+  hub.broadcastShellItem = (item) => {
+    items.push(item);
+    broadcast(item);
+  };
+  return (threadId: string) =>
+    items
+      .filter((i) => i.kind === "thread.updated" && (i.thread as Record<string, unknown>).id === threadId)
+      .map((i) => i.thread as Record<string, unknown>);
+}
+/** A gate and the function that opens it. */
+function gate(): { promise: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => (open = resolve));
+  cleanups.push(() => open());
+  return { promise, open };
+}
+/** The row the VM's T3 lists after the restart: the run it was in the middle of ended `interrupted`. */
+const restartedRow = (row: Record<string, unknown>) => ({ ...row, status: "interrupted", activeRunId: null, activityRunStatus: null });
+
+/** A WebSocket client of the Hub, paired like the T3 app (as `connectHubClient` in sentinel.test.ts). */
+async function connectHubClient(handle: SentinelServerHandle, cfg: SentinelConfig) {
+  const base = `http://127.0.0.1:${handle.server.port}`;
+  const pairRes = await fetch(`${base}/api/pair`, {
+    method: "POST",
+    headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" },
+    body: JSON.stringify({ slot: "hub" }),
+  });
+  const { code } = (await pairRes.json()) as { code: string };
+  const tokRes = await fetch(`${base}/oauth/token`, {
+    method: "POST",
+    headers: { host: cfg.hub!.host, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ subject_token: code, client_label: "Mac" }),
+  });
+  const { access_token: bearer } = (await tokRes.json()) as { access_token: string };
+  const tickRes = await fetch(`${base}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { host: cfg.hub!.host, authorization: `Bearer ${bearer}` },
+  });
+  const { ticket } = (await tickRes.json()) as { ticket: string };
+  const ws = new WebSocket(`ws://127.0.0.1:${handle.server.port}/ws?wsTicket=${ticket}&orchestrationProtocol=2`, {
+    headers: { host: cfg.hub!.host },
+  } as unknown as string[]);
+  cleanups.push(() => ws.close());
+  const inbox: Array<Record<string, unknown>> = [];
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve());
+    ws.addEventListener("error", () => reject(new Error("hub ws failed")));
+    ws.addEventListener("message", (ev) => inbox.push(JSON.parse(String(ev.data)) as Record<string, unknown>));
+  });
+  const exitOf = async (id: string) => {
+    await waitFor(() => inbox.some((f) => f._tag === "Exit" && f.requestId === id), 5_000);
+    return inbox.find((f) => f._tag === "Exit" && f.requestId === id)!.exit as { _tag: string };
+  };
+  const request = (id: string, tag: string, payload: unknown = {}) => ws.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+  return { request, exitOf };
+}
+
+describe("a chat whose VM scales stays Working (served preparing, not interrupted)", () => {
+  test("while an upsize that will continue it runs: sidebar row and open view show it preparing, through the post-wake window", async () => {
+    const { handle, boat, vm } = await setupHub();
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-live", projectId, true, { latestRunId: "run-thread-live" }));
+    seedThread(handle, "sb-1", threadRow("thread-idle", projectId, false));
+    internals(handle).storeProjectionCache("thread-live", {
+      thread: { id: "thread-live" },
+      runs: [{ id: "run-thread-live", ordinal: 1, status: "running" }],
+      turnItems: [{ id: "item-1", runId: "run-thread-live", status: "running" }],
+      visibleTurnItems: [],
+      providerThreads: [{ id: "pt-1", pendingBackgroundTasks: [{ taskId: "bash:1", kind: "command" }] }],
+    });
+    const rowsOf = captureBroadcastRows(handle);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+
+    // Sidebar: preparing (T3 puts it in Working), never the ended run; the Hub's stored row is untouched
+    expect(served(handle, "thread-live")).toMatchObject({ status: "preparing", activityRunStatus: "preparing", activeRunId: null });
+    expect(rowsOf("thread-live").at(-1)).toMatchObject({ status: "preparing", activityRunStatus: "preparing" });
+    expect(internals(handle).threadShells.get("thread-live")).toMatchObject({ status: "running", activeRunId: "run-thread-live" });
+    expect(served(handle, "thread-idle").status).toBe("idle");
+    // Open view: the run is preparing (not interrupted), its dead items ended, no dead background work
+    const view = internals(handle).sleepingThreadView("thread-live", "sb-1")!;
+    expect((view.runs as Array<Record<string, unknown>>).find((r) => r.id === "run-thread-live")?.status).toBe("preparing");
+    expect((view.turnItems as Array<Record<string, unknown>>).find((i) => i.id === "item-1")?.status).toBe("interrupted");
+    expect((view.providerThreads as Array<Record<string, unknown>>)[0].pendingBackgroundTasks).toEqual([]);
+
+    // Up again, the VM lists the old run interrupted until the continue lands: still served preparing
+    vm.threads.push(restartedRow(internals(handle).threadShells.get("thread-live")!), internals(handle).threadShells.get("thread-idle")!);
+    const dispatch = gate();
+    vm.ctl.dispatchGate = dispatch.promise;
+    resume.open();
+    await waitFor(() => vm.dispatches.length === 1);
+    expect(internals(handle).threadShells.get("thread-live")?.status).toBe("interrupted");
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+    expect(served(handle, "thread-live")).toMatchObject({ status: "preparing", activityRunStatus: "preparing" });
+
+    // The continue landed: the VM's own row (its new run) follows; the Hub broadcasts no stale interrupted row
+    dispatch.open();
+    expect((await upsize).ok).toBe(true);
+    expect(rowsOf("thread-live").some((r) => r.status === "interrupted")).toBe(false);
+  });
+
+  test("resizing a VM already asleep moves the chat it stopped mid-run from interrupted back to Working", async () => {
+    const { handle, boat } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    await handle.hub!.sleepHubSandbox("sb-1");
+    expect(served(handle, "thread-live").status).toBe("interrupted");
+    const rowsOf = captureBroadcastRows(handle);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "manual" });
+    await waitFor(() => rowsOf("thread-live").length > 0);
+    expect(rowsOf("thread-live").at(-1)).toMatchObject({ status: "preparing", activityRunStatus: "preparing" });
+    resume.open();
+    expect((await upsize).ok).toBe(true);
+  });
+
+  test("autoContinue false: the chat is shown interrupted while the VM scales, as before", async () => {
+    const { handle, boat } = await setupHub((cfg) => {
+      cfg.boat.autoUpsize = { to: "xlarge", autoContinue: false, sustainSecs: 5 };
+    });
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test", autoContinue: false });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    expect(served(handle, "thread-live")).toMatchObject({ status: "interrupted", activityRunStatus: null });
+    resume.open();
+    expect((await upsize).ok).toBe(true);
+  });
+
+  test("a failed upsize shows the chat interrupted again, and says so to the sidebar", async () => {
+    const { handle, boat } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const rowsOf = captureBroadcastRows(handle);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    boat.resume = async () => {
+      await resume.promise;
+      throw new Error("capacity unavailable");
+    };
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" }).catch((err: unknown) => err);
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    expect(served(handle, "thread-live").status).toBe("preparing");
+    resume.open();
+    await upsize;
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("sleeping");
+    expect(served(handle, "thread-live")).toMatchObject({ status: "interrupted", activityRunStatus: null });
+    expect(rowsOf("thread-live").at(-1)).toMatchObject({ status: "interrupted" });
+  });
+
+  test("a continue the VM refuses shows that chat interrupted; the others stay preparing until theirs lands", async () => {
+    const { handle, boat, vm } = await setupHub();
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-a", projectId, true));
+    seedThread(handle, "sb-1", threadRow("thread-b", projectId, true));
+    vm.failDispatches.add("thread-b");
+    const rowsOf = captureBroadcastRows(handle);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    const dispatch = gate();
+    vm.ctl.dispatchGate = dispatch.promise;
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    for (const tid of ["thread-a", "thread-b"]) vm.threads.push(restartedRow(internals(handle).threadShells.get(tid)!));
+    resume.open();
+    await waitFor(() => vm.dispatches.length === 1);
+    dispatch.open();
+    const result = await upsize;
+    expect(result.ok && Object.keys(result.continueErrors)).toEqual(["thread-b"]);
+    expect(served(handle, "thread-b")).toMatchObject({ status: "interrupted" });
+    expect(rowsOf("thread-b").at(-1)).toMatchObject({ status: "interrupted" });
+    expect(rowsOf("thread-a").some((r) => r.status === "interrupted")).toBe(false);
+  });
+
+  test("Stop while the VM scales cancels that chat's continue: answered at once, shown interrupted, never continued", async () => {
+    const { handle, boat, vm, cfg } = await setupHub();
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-live", projectId, true));
+    seedThread(handle, "sb-1", threadRow("thread-other", projectId, true));
+    const client = await connectHubClient(handle, cfg);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+
+    client.request("stop", "orchestration.dispatchCommand", {
+      type: "run.interrupt",
+      commandId: "cmd-stop",
+      threadId: "thread-live",
+      runId: "run-thread-live",
+    });
+    expect((await client.exitOf("stop"))._tag).toBe("Success");
+    expect(boat.resumed).toEqual([]);
+    expect(served(handle, "thread-live")).toMatchObject({ status: "interrupted" });
+    expect(served(handle, "thread-other").status).toBe("preparing");
+
+    resume.open();
+    const result = await upsize;
+    expect(result.ok && result.continuedThreadIds).toEqual(["thread-other"]);
+    expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-other"]);
+  });
 });
 
 describe("watchdog autoUpsize propagation", () => {

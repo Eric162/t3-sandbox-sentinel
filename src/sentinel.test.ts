@@ -3478,6 +3478,42 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(boat.resumed).toEqual([sandboxId]);
     });
 
+    /** The sidebar row the Hub serves while it holds a message for the chat: preparing, with no run of its own. */
+    const heldPreparing = (t: Record<string, unknown>) => t.status === "preparing" && t.activityRunStatus === "preparing" && t.activeRunId === null;
+
+    test("while the Hub holds a message for a waking chat, its sidebar row is preparing (Working) until the VM takes it", async () => {
+      const { vm, client, boat, handle } = await sleepingChat("vm-queue-working");
+      // The sleep showed the run it stopped ended
+      await client.waitForFrame(shellThreadUpdate("thread-zz", (t) => t.status === "interrupted"));
+      const seenBefore = vm.seenMethods.length;
+      const release = holdWake(boat);
+      client.request("send", "orchestration.dispatchCommand", appMessage("thread-zz", "w1", "Back to work"));
+      expect(await exitTag(client, "send")).toBe("Success");
+      const row = await client.waitForFrame(shellThreadUpdate("thread-zz", heldPreparing));
+      const thread = (row.values as Array<{ thread?: Record<string, unknown> }>).find((v) => v.thread?.id === "thread-zz")!.thread!;
+      if (t3Contracts) expect(t3Contracts.decodeFrame("orchestration.subscribeShell", row)).toEqual([{ ok: true }]);
+      expect(typeof thread.latestRunId).toBe("string");
+      // The stored row (read by the park and close guards) is untouched
+      const stored = (handle.hub as unknown as { threadShells: Map<string, Record<string, unknown>> }).threadShells.get("thread-zz")!;
+      expect(stored.status).not.toBe("preparing");
+
+      release();
+      await until(() => vmMessages(vm, seenBefore).length === 1);
+    });
+
+    test("a wake that fails takes the held chat's sidebar row back from preparing", async () => {
+      const { client, boat } = await sleepingChat("vm-queue-working-fail");
+      await client.waitForFrame(shellThreadUpdate("thread-zz", (t) => t.status === "interrupted"));
+      const release = holdWake(boat);
+      boat.resumeError = new Error("boat resume failed: capacity unavailable");
+      client.request("send", "orchestration.dispatchCommand", appMessage("thread-zz", "f1", "Back to work"));
+      expect(await exitTag(client, "send")).toBe("Success");
+      await client.waitForFrame(shellThreadUpdate("thread-zz", heldPreparing));
+      release();
+      // Back to the run its stop ended, as before the message
+      await client.waitForFrame(shellThreadUpdate("thread-zz", (t) => t.status === "interrupted" && t.activityRunStatus === null));
+    });
+
     test("messages sent during the wake are held in order and delivered in that order", async () => {
       const { vm, client, boat } = await sleepingChat("vm-queue-order");
       const seenBefore = vm.seenMethods.length;
@@ -4445,6 +4481,39 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(boat.stopped).toEqual([sandboxId]);
       expect(handle.state.getHubSandbox(sandboxId)?.parkedAt).toBeTruthy();
       expect(logged.some((l) => l.includes(`parking settled sandbox ${sandboxId} (my-app) — trigger: watchdog all-archived`))).toBe(true);
+    });
+
+    test("t3_thread_wait on a sleeping chat whose held message is on its way waits (preparing) instead of reporting it ended", async () => {
+      const { vm, boat, handle, cfg, client, sandboxId } = await chatOnParkingHub("wait-held-message");
+      vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null });
+      await client.waitForFrame(shellThreadUpdate("thread-p", (t) => t.status === "idle"));
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      // No cached history: the wait reads the chat's sidebar row
+      const hub = handle.hub as unknown as { projectionCache: Map<string, unknown>; projectionCacheFile(t: string): string };
+      hub.projectionCache.delete("thread-p");
+      rmSync(hub.projectionCacheFile("thread-p"), { force: true });
+      let release!: () => void;
+      boat.resumeGate = new Promise<void>((r) => (release = r));
+      cleanups.push(() => release());
+
+      client.request("send", "orchestration.dispatchCommand", {
+        type: "message.dispatch",
+        commandId: "cmd-held",
+        threadId: "thread-p",
+        messageId: "m-held",
+        text: "Back to work",
+        attachments: [],
+      });
+      await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "send");
+      const { result } = await mcpTool(handle, cfg, "Coordinator", "t3_thread_wait", { threadId: "thread-p", timeoutMs: 400 });
+      expect(result.structuredContent).toMatchObject({ timedOut: true, status: "preparing" });
+
+      // The wake fails: the message failed, the chat is shown as before, and the wait ends at once
+      boat.resumeError = new Error("capacity unavailable");
+      release();
+      await until(() => handle.state.getHub()?.heldTurns?.["thread-p"]?.turns.every((t) => t.status === "failed") === true);
+      const after = await mcpTool(handle, cfg, "Coordinator", "t3_thread_wait", { threadId: "thread-p", timeoutMs: 5_000 });
+      expect(after.result.structuredContent).toMatchObject({ timedOut: false, status: "idle" });
     });
 
     test("watchdog all-archived parks a VM whose only background tasks are orphans on cancelled chats (2026-11-30)", async () => {
