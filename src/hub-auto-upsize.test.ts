@@ -610,6 +610,19 @@ describe("Hub automatic sandbox upsize", () => {
     expect(reloaded.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedAt: record.upsizedAt });
   });
 
+  test("a cancelled chat with orphaned background tasks is not continued after the upsize (2026-11-30)", async () => {
+    const { handle, vm } = await setupHub();
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-live", projectId, true));
+    seedThread(handle, "sb-1", threadRow("thread-cancelled", projectId, false, {
+      status: "cancelled",
+      pendingBackgroundTasks: [{ taskId: "exec:0#32f2", kind: "command" }],
+    }));
+    const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(result.ok && result.continuedThreadIds).toEqual(["thread-live"]);
+    expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-live"]);
+  });
+
   test("autoContinue false performs the resize without dispatching a continuation", async () => {
     const { handle, boat, vm } = await setupHub((cfg) => {
       cfg.boat.autoUpsize = { to: "xlarge", autoContinue: false, sustainSecs: 5 };
