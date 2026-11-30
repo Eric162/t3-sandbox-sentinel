@@ -34,6 +34,7 @@ import {
   DEFAULT_MAX_PARKED_SANDBOXES,
   DEFAULT_PARKED_TTL_HOURS,
   resolveAutoUpsizeConfig,
+  resolveVmHealthThresholds,
   type ProjectConfig,
   type ProjectKlavConfig,
   type SentinelConfig,
@@ -41,6 +42,7 @@ import {
 import { DEFAULT_DISPATCH_TIMEOUT_MS, HubMcpHandler, formatRpcFailure, type HubParkRequest, type HubSandboxPhase } from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
+import { VmHealthMonitor, type VmHealthSandbox } from "./hub-vm-health.ts";
 import {
   ASLEEP_RECORDED_COMMANDS,
   applyThreadCommandToRow,
@@ -1150,6 +1152,9 @@ export class HubServer {
   /** When each parked VM last woke, by sandbox id (see `unparkHoldMs`). */
   private readonly unparkedAt = new Map<string, number>();
   private parkedSweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** Observational VM health log (`[vm-health]`): classifies heartbeat facts, never acts on them. Memory only. */
+  private readonly vmHealth: VmHealthMonitor;
+  private vmHealthTimer: ReturnType<typeof setInterval> | null = null;
   /** Chats answered before their VM was ready (booting or failed), by thread id. */
   private readonly pendingThreads = new Map<string, PendingThreadLaunch>();
   /** Bookkeeping commands (visit, pin, tag...) for chats whose VM is asleep, sent when it next wakes; by thread id. */
@@ -1275,6 +1280,7 @@ export class HubServer {
     private readonly rateLimiter?: AuthRateLimiter,
   ) {
     this.boat = asSandboxProvider(provider);
+    this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
     if (
@@ -1337,6 +1343,7 @@ export class HubServer {
         sleepSandbox: (sandboxId, reason) => this.sleepHubSandbox(sandboxId, reason ? { reason } : {}),
         parkSandbox: (sandboxId, request) => this.parkHubSandbox(sandboxId, request),
         getUpsizeProgress: (sandboxId) => this.upsizeProgress.get(sandboxId),
+        getVmHealth: (sandboxId) => this.vmHealthStatus(sandboxId),
         readVmThreads: async (sandboxId) => {
           const sb = this.state.getHubSandbox(sandboxId);
           if (!sb || sb.phase !== "running") return null;
@@ -1418,6 +1425,54 @@ export class HubServer {
     this.parkedSweepTimer = setInterval(tick, Math.max(60, this.config.boat.reaperIntervalSecs) * 1000);
     (this.parkedSweepTimer as { unref?: () => void }).unref?.();
     setTimeout(tick, 15_000).unref?.();
+    // No heartbeat arrives to report a VM whose heartbeat stopped: a sweep does
+    this.vmHealthTimer = setInterval(() => this.sweepVmHealth(), 60_000);
+    (this.vmHealthTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** Runs the VM health sweep: `silent` VMs, reminders, forgetting VMs that left running. Never throws. */
+  sweepVmHealth(nowMs = Date.now()): void {
+    try {
+      this.vmHealth.sweep(
+        this.state.listHubSandboxes().map((sb) => this.vmHealthSandbox(sb)),
+        nowMs,
+        (sandboxId) => this.vmHealthBusy(sandboxId),
+      );
+    } catch (err) {
+      console.warn(`[vm-health] sweep failed: ${redactForLog(err)}`);
+    }
+  }
+
+  private vmHealthSandbox(sb: HubSandboxRecord): VmHealthSandbox {
+    const upsize = resolveAutoUpsizeConfig(this.config, this.state.getAllProjects(this.config)[sb.project]);
+    return {
+      sandboxId: sb.sandboxId,
+      project: sb.project,
+      phase: sb.phase,
+      size: sb.size,
+      canUpsize: !!upsize && sb.size !== upsize.to && !sb.upsizedAt,
+      lastHeartbeatAt: sb.lastHeartbeatAt,
+    };
+  }
+
+  /** A sleep, wake, teardown or resize is under way: its heartbeat gap is expected, not `silent`. */
+  private vmHealthBusy(sandboxId: string): boolean {
+    return (
+      this.inFlightSleeps.has(sandboxId) ||
+      this.inFlightWakes.has(sandboxId) ||
+      this.destroyingSandboxes.has(sandboxId) ||
+      this.upsizeProgress.has(sandboxId)
+    );
+  }
+
+  /** The `health` section of `sentinel_status` for a running VM (redacted commands only), or null. */
+  private vmHealthStatus(sandboxId: string): Record<string, unknown> | null {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "running") return null;
+    return this.vmHealth.status(this.vmHealthSandbox(sb), Date.now(), this.vmHealthBusy(sandboxId), (threadId) => {
+      const title = this.threadShells.get(threadId)?.title;
+      return typeof title === "string" ? title : null;
+    });
   }
 
   private restoreLiveSandboxes(): void {
@@ -1519,6 +1574,8 @@ export class HubServer {
     this.cancelSelfUpdateProjectBakes();
     if (this.parkedSweepTimer) clearInterval(this.parkedSweepTimer);
     this.parkedSweepTimer = null;
+    if (this.vmHealthTimer) clearInterval(this.vmHealthTimer);
+    this.vmHealthTimer = null;
     this.shellStore.flush();
     for (const timer of this.pauseRetries.values()) clearTimeout(timer);
     this.pauseRetries.clear();
@@ -6317,6 +6374,8 @@ export class HubServer {
         s.sleepingSince = null;
         s.wakeFailure = null;
       })!;
+      // A woken VM has fresh processes: no CPU window or class from before it slept
+      this.vmHealth.forget(sandboxId);
 
       step = "bridge";
       this.attachBridge(updated);
@@ -6883,11 +6942,18 @@ export class HubServer {
     if (!sb) return;
 
     switch (payload.event) {
-      case "heartbeat":
-        this.state.updateHubSandbox(sb.sandboxId, (s) => {
+      case "heartbeat": {
+        const updated = this.state.updateHubSandbox(sb.sandboxId, (s) => {
           s.lastHeartbeatAt = new Date().toISOString();
         });
+        // Observational only, and kept in memory: the facts hold command lines, never state.json
+        try {
+          if (updated) this.vmHealth.ingest(this.vmHealthSandbox(updated), payload.detail, Date.now());
+        } catch (err) {
+          console.warn(`[vm-health] heartbeat of ${sb.sandboxId} not classified: ${redactForLog(err)}`);
+        }
         break;
+      }
 
       case "all-archived":
         if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) {
