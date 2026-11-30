@@ -135,6 +135,8 @@ export interface HubMcpBridge {
   sleepSandbox: (sandboxId: string, reason?: string) => Promise<void>;
   /** In-flight in-place resize metadata, while `t3_thread_wait` must keep waiting instead of reporting `interrupted`. */
   getUpsizeProgress?: (sandboxId: string) => { fromSize: string; toSize: string; trigger: string } | undefined;
+  /** Observational VM health of a running VM (classes, pressure, redacted commands), or null. */
+  getVmHealth?: (sandboxId: string) => Record<string, unknown> | null;
   /**
    * Parks a VM whose chats are all settled (see `boat.settleAction`); true when it ends parked.
    * Refused while a chat on it is live or an open top-level chat is not settled.
@@ -479,7 +481,8 @@ const MCP_TOOLS = [
   },
   {
     name: "sentinel_status",
-    description: "Return live Sentinel Hub capacity, active sandboxes, and registered projects.",
+    description:
+      "Return live Sentinel Hub capacity, active sandboxes, and registered projects. Each running sandbox has a `health` section (observational only): its VM class (ok, saturated, shell-unavailable, silent, unknown), heartbeat age, IO and memory pressure, and per live chat its class (advancing, waiting, long-command, quiet-command, saturated, ghost, stale, unknown), minutes without progress and top redacted command.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -3391,6 +3394,7 @@ export class HubMcpHandler {
         parkedAt: s.parkedAt ?? null,
         createdAt: s.createdAt,
         lastHeartbeatAt: s.lastHeartbeatAt,
+        ...(s.phase === "running" ? { health: this.bridge.getVmHealth?.(s.sandboxId) ?? null } : {}),
       })),
       projects: this.toolProjectList({}).projects,
     };

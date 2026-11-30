@@ -1193,3 +1193,102 @@ describe("Hub sandbox pause reasons", () => {
     expect(handle.state.getHubSandbox("sb-1")?.sleepReason ?? null).toBeNull();
   });
 });
+
+describe("Hub VM health (observational)", () => {
+  const status = async (handle: SentinelServerHandle) => {
+    const mcp = (handle.hub as unknown as { mcp: { dispatchTool(name: string, args: Record<string, unknown>, caller: unknown): Promise<Record<string, unknown>> } }).mcp;
+    const out = await mcp.dispatchTool("sentinel_status", {}, { clientId: "test", scope: "full-access" });
+    return (out.sandboxes as Array<Record<string, unknown>>).find((s) => s.sandboxId === "sb-1")!;
+  };
+  const heartbeat = (health: unknown) => ({
+    slot: "hub:sb-1",
+    sandboxId: "sb-1",
+    event: "heartbeat" as const,
+    detail: { activeThreads: 1, liveAgents: 1, cpuLoad: 0.1, health },
+  });
+  const quietChat = {
+    threadId: "thread-q",
+    subagent: false,
+    status: "running",
+    activityRunStatus: "running",
+    updatedAgeSecs: 200 * 60,
+    itemCount: 12,
+    blockedOnThreadWait: false,
+    tasks: [],
+    commands: {
+      agentPid: 10,
+      agentComm: "claude",
+      count: 1,
+      dCount: 1,
+      cpuSecs: 0,
+      top: [{ pid: 11, comm: "bun", cmd: "bun test --token sekret-value", ageSecs: 9000, cpuSecs: 0, state: "D", rssMb: 700 }],
+    },
+  };
+  const health = {
+    v: 1,
+    windowSecs: 60,
+    vm: { cpus: 8, load1PerCpu: 0.3, memAvailPct: 55, io: { someAvg60: 1, someAvg300: 2, fullAvg60: 0, fullAvg300: 1 } },
+    chats: [quietChat],
+  };
+
+  test("a heartbeat's health shows in sentinel_status, redacted, and never reaches state.json or changes the VM", async () => {
+    const { handle, boat, dir } = await setupHub();
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-q", projectId, true, { title: "Fix flaky test" }));
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.lastHeartbeatAt = "2026-01-01T00:00:00.000Z";
+    });
+    const lines: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    try {
+      await handle.hub!.handleWatchdogEvent(heartbeat(health));
+    } finally {
+      console.log = origLog;
+    }
+    expect(handle.state.getHubSandbox("sb-1")!.lastHeartbeatAt).not.toBe("2026-01-01T00:00:00.000Z");
+    expect(lines.filter((l) => l.startsWith("[vm-health]")).map((l) => l.split(" | ")[0])).toEqual([
+      "[vm-health] vm sb-1 (my-app) new -> ok",
+      "[vm-health] chat sb-1/thread-q new -> quiet-command: no progress 200m; 1 command(s) used 0.0% of a core over 60s",
+    ]);
+
+    const sb = await status(handle);
+    expect(sb.health).toMatchObject({
+      class: "ok",
+      size: "large",
+      canUpsize: true,
+      memAvailPct: 55,
+      chats: [{ threadId: "thread-q", title: "Fix flaky test", class: "quiet-command", minsWithoutProgress: 200, topCommand: "bun test --token <redacted>" }],
+    });
+    expect(JSON.stringify(sb)).not.toContain("sekret");
+    expect(readFileSync(join(dir, "state.json"), "utf8")).not.toContain("bun test");
+    // Observational only
+    expect(handle.state.getHubSandbox("sb-1")!.phase).toBe("running");
+    expect(boat.stopped).toEqual([]);
+  });
+
+  test("a malformed or missing health still records the heartbeat, as unknown", async () => {
+    const { handle } = await setupHub();
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.lastHeartbeatAt = "2026-01-01T00:00:00.000Z";
+    });
+    await handle.hub!.handleWatchdogEvent(heartbeat({ v: 1, vm: "nope", chats: 7 }));
+    expect(handle.state.getHubSandbox("sb-1")!.lastHeartbeatAt).not.toBe("2026-01-01T00:00:00.000Z");
+    expect((await status(handle)).health).toMatchObject({ class: "unknown", reason: "no health facts", chats: [] });
+
+    await handle.hub!.handleWatchdogEvent({ slot: "hub:sb-1", sandboxId: "sb-1", event: "heartbeat" });
+    expect((await status(handle)).health).toMatchObject({ class: "unknown", chats: [] });
+  });
+
+  test("a wake forgets the VM's health; a sleeping VM shows none", async () => {
+    const { handle } = await setupHub();
+    await handle.hub!.handleWatchdogEvent(heartbeat(health));
+    expect(((await status(handle)).health as { chats: unknown[] }).chats).toHaveLength(1);
+
+    await handle.hub!.handleWatchdogEvent({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle" });
+    expect((await status(handle)).health).toBeUndefined();
+    handle.hub!.sweepVmHealth();
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect((await status(handle)).health).toMatchObject({ class: "unknown", chats: [] });
+  });
+});

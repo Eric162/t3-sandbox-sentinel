@@ -68,6 +68,51 @@ export function resolveAutoUpsizeConfig(config: SentinelConfig, project?: Projec
 }
 
 /**
+ * Thresholds of the Hub's VM health log (`hub.vmHealth`). Observational only: they pick the class
+ * logged for each live chat and VM (src/hub-vm-health.ts) and never park, sleep or stop anything.
+ */
+export interface VmHealthThresholds {
+  /** Minutes without a change to the chat's row (`updatedAt` on the VM) before it stops counting as advancing (default 30). */
+  progressStaleMins: number;
+  /** Minutes without progress before commands that use no CPU are logged as `quiet-command` (default 120). */
+  quietCommandMins: number;
+  /** Minutes without progress, with no commands and nothing waited on, before a chat is logged as `ghost` (default 180). */
+  ghostMins: number;
+  /** Commands below this % of one core over the heartbeat window count as using no CPU (default 1). */
+  quietCpuPct: number;
+  /** The VM counts as saturated at or above this IO pressure, `/proc/pressure/io` `some avg300` (default 80). */
+  saturatedIoSomeAvg300: number;
+  /** The VM counts as saturated at or below this % of memory available (default 10). */
+  saturatedMemAvailPct: number;
+  /** Minutes without a heartbeat before a running VM is logged as `silent` (default 5). */
+  silentMins: number;
+  /** Minutes a background task's child chat has been terminal before it is logged as an orphan child task (default 15). */
+  orphanChildMins: number;
+  /** Minutes between reminder lines for a chat or VM that stays non-OK (default 60). */
+  reminderMins: number;
+  /** Heartbeats in a row a new class must hold before it replaces the logged one, so a value at a threshold does not flap (default 2). */
+  confirmHeartbeats: number;
+}
+
+export const DEFAULT_VM_HEALTH_THRESHOLDS: VmHealthThresholds = {
+  progressStaleMins: 30,
+  quietCommandMins: 120,
+  ghostMins: 180,
+  quietCpuPct: 1,
+  saturatedIoSomeAvg300: 80,
+  saturatedMemAvailPct: 10,
+  silentMins: 5,
+  orphanChildMins: 15,
+  reminderMins: 60,
+  confirmHeartbeats: 2,
+};
+
+/** The VM health thresholds in effect: `hub.vmHealth` over the defaults. */
+export function resolveVmHealthThresholds(config: SentinelConfig): VmHealthThresholds {
+  return { ...DEFAULT_VM_HEALTH_THRESHOLDS, ...(config.hub?.vmHealth ?? {}) };
+}
+
+/**
  * Git author identity set in every chat VM (`git config --global user.name/user.email`), at boot
  * before T3 starts and in bakes so snapshots carry it. Either field may be set alone.
  */
@@ -270,6 +315,8 @@ export interface HubConfig {
   autoArchiveOnLimit?: boolean;
   /** Optional preview routing and server-browser stream tuning. */
   preview?: HubPreviewConfig;
+  /** Thresholds of the VM health log (observational only); each one falls back to its default. */
+  vmHealth?: Partial<VmHealthThresholds>;
 }
 
 export type SandboxProviderConfig =
@@ -669,6 +716,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
       ...(preview ? { preview } : {}),
+      ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
     };
   }
 
@@ -894,6 +942,19 @@ function parseNonNegativeInteger(val: unknown, name: string, fallback: number): 
     throw new Error(`Config "${name}" must be a non-negative integer (0 disables the cap)`);
   }
   return n;
+}
+
+function parseVmHealthThresholds(raw: unknown): Partial<VmHealthThresholds> {
+  if (raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("Config \"hub.vmHealth\" must be an object");
+  const out: Partial<VmHealthThresholds> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!(key in DEFAULT_VM_HEALTH_THRESHOLDS)) throw new Error(`Unknown config "hub.vmHealth.${key}"`);
+    const n = typeof val === "number" ? val : typeof val === "string" && val.trim() !== "" ? Number(val) : NaN;
+    if (!Number.isFinite(n) || n <= 0) throw new Error(`Config "hub.vmHealth.${key}" must be a positive number`);
+    out[key as keyof VmHealthThresholds] = n;
+  }
+  return out;
 }
 
 function parsePositiveHours(val: unknown, name: string, fallback: number): number {

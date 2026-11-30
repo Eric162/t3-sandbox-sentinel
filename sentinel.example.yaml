@@ -40,6 +40,19 @@ hub:
   # When true and launching a new chat hits hub.maxSandboxes, automatically archive the oldest
   # unpinned sleeping chat instead of failing with "Hub sandbox limit reached" (default false).
   # autoArchiveOnLimit: true
+  # VM health log (observational only: `[vm-health]` lines and `sentinel_status.health`, never parks or stops).
+  # Each live chat is classed advancing, waiting, long-command, quiet-command, saturated, ghost, stale or unknown.
+  # vmHealth:
+  #   progressStaleMins: 30        # no row change for this long: no longer advancing
+  #   quietCommandMins: 120        # commands with ~0 CPU this long without progress: quiet-command
+  #   ghostMins: 180               # no commands, nothing waited on, this long without progress: ghost
+  #   quietCpuPct: 1               # commands under this % of one core over the window use "no CPU"
+  #   saturatedIoSomeAvg300: 80    # /proc/pressure/io some avg300 at or above: saturated
+  #   saturatedMemAvailPct: 10     # MemAvailable at or below this %: saturated
+  #   silentMins: 5                # running VM with no heartbeat this long: silent
+  #   orphanChildMins: 15          # background task whose child chat ended this long ago: orphanChildTask
+  #   reminderMins: 60             # one reminder line per non-OK chat or VM per this many minutes
+  #   confirmHeartbeats: 2         # a new class must hold this many heartbeats in a row before it is logged
   # Fast Native Desktop Preview Gateway (60-120 FPS in T3 Desktop Electron <webview>, 0 disk on Sentinel)
   # preview:
   #   mode: desktop-proxy        # "desktop-proxy" (recommended for Desktop) or "server" (default JPEG stream)
