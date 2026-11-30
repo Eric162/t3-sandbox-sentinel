@@ -10,7 +10,7 @@
  * the VM so T3 decides. Unarchive and unsettle are not recorded: an unsettled chat leaves a parked
  * VM's settled state, and either one is usually followed by a message, which needs the VM anyway.
  */
-import { isChildThreadRow, isLiveThreadRow } from "./hub-park-guard.ts";
+import { isChildThreadRow, isLiveThreadRow, pendingBackgroundTasks } from "./hub-park-guard.ts";
 
 /** The commands the Hub records for a sleeping chat instead of waking its VM. */
 export const ASLEEP_RECORDED_COMMANDS = new Set(["thread.archive", "thread.settle"]);
@@ -33,7 +33,7 @@ export function asleepRecordRefusal(row: Record<string, unknown> | undefined, pa
   if (row.archivedAt != null || row.deletedAt != null) return "the chat is not open";
   if (isLiveThreadRow(row)) return "the chat has a live run";
   if (row.pendingRuntimeRequest != null) return "the chat waits on a request";
-  if (Array.isArray(row.pendingBackgroundTasks) && row.pendingBackgroundTasks.length > 0) return "the chat has background work";
+  if (pendingBackgroundTasks(row).length > 0) return "the chat has background work";
   if (payload.type === "thread.settle" && typeof payload.expectedLatestRunId === "string" && payload.expectedLatestRunId !== row.latestRunId) {
     return "the chat's latest run differs from the one the settle expects";
   }

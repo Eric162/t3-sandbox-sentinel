@@ -4447,6 +4447,46 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(logged.some((l) => l.includes(`parking settled sandbox ${sandboxId} (my-app) — trigger: watchdog all-archived`))).toBe(true);
     });
 
+    test("watchdog all-archived parks a VM whose only background tasks are orphans on cancelled chats (2026-11-30)", async () => {
+      const { vm, boat, handle, sandboxId } = await chatOnParkingHub("park-orphan-tasks");
+      // As in prod: a cancelled, settled chat (and its cancelled subagent) still list tasks no process is behind
+      const settledAt = new Date().toISOString();
+      const cancelled = { status: "cancelled", activeRunId: null, activityRunStatus: null, settledAt };
+      vm.threads.set("thread-p", {
+        ...vm.threads.get("thread-p")!,
+        ...cancelled,
+        pendingBackgroundTasks: [{ taskId: "exec:0#32f2", kind: "command" }],
+      });
+      vm.threads.set("thread-sub", {
+        ...vm.threads.get("thread-p")!,
+        id: "thread-sub",
+        lineage: { parentThreadId: "thread-p", relationshipToParent: "subagent", rootThreadId: "thread-p" },
+        ...cancelled,
+        pendingBackgroundTasks: [{ taskId: "call_9f76#1", kind: "subagent" }],
+      });
+      const logged = captureLogs();
+      await handle.hub!.handleWatchdogEvent({ slot: `hub:${sandboxId}`, sandboxId, event: "all-archived" });
+      expect(logged.some((l) => l.includes(`not parking ${sandboxId}`))).toBe(false);
+      expect(boat.stopped).toEqual([sandboxId]);
+      expect(handle.state.getHubSandbox(sandboxId)?.parkedAt).toBeTruthy();
+    });
+
+    test("watchdog all-archived still does not park a VM whose failed chat holds background tasks", async () => {
+      const { vm, boat, handle, sandboxId } = await chatOnParkingHub("park-failed-tasks");
+      vm.threads.set("thread-p", {
+        ...vm.threads.get("thread-p")!,
+        status: "failed",
+        activeRunId: null,
+        activityRunStatus: null,
+        settledAt: new Date().toISOString(),
+        pendingBackgroundTasks: [{ taskId: "sub:1", kind: "subagent" }],
+      });
+      const logged = captureLogs();
+      await handle.hub!.handleWatchdogEvent({ slot: `hub:${sandboxId}`, sandboxId, event: "all-archived" });
+      expect(boat.stopped).toEqual([]);
+      expect(logged.some((l) => l.includes(`not parking ${sandboxId}: chat thread-p is running`))).toBe(true);
+    });
+
     // ── Archiving one chat over MCP never deletes a VM with an open or running chat ─────────────
 
     const archivedOnVm = (vm: ReturnType<typeof startFakeVmT3Server>, threadId: string) =>

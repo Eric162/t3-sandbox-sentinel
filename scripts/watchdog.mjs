@@ -328,6 +328,14 @@ function isThreadSettled(t) {
   return t.settledAt != null;
 }
 
+// The thread's background tasks that are work, as `pendingBackgroundTasks` in src/hub-park-guard.ts
+// (the Hub's park guard; keep both in step). Tasks left on a cancelled chat with no live run are
+// orphans T3 kept on the row with no process behind them: they never keep this VM up.
+function pendingBackgroundWork(t) {
+  if (t.status === "cancelled" && t.activeRunId == null && t.activityRunStatus == null) return [];
+  return t.pendingBackgroundTasks ?? [];
+}
+
 async function inspectShell() {
   const res = await fetch(`${T3_ORIGIN}/api/orchestration/shell`, {
     headers: {
@@ -350,7 +358,7 @@ async function inspectShell() {
 
   const running = (t) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status);
   const liveAgents = threads.filter((t) => {
-    const hasBg = (t.pendingBackgroundTasks ?? []).some(
+    const hasBg = pendingBackgroundWork(t).some(
       (task) => !(task.taskId?.startsWith("pull-request-watch:") && task.awaited !== true),
     );
     return hasBg || (running(t) && !waitsOnPerson(t));

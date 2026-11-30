@@ -41,9 +41,21 @@ export function waitsOnPerson(row: Record<string, unknown>): boolean {
   return !(delegated && req.kind === "user_input");
 }
 
+/**
+ * The background tasks T3 lists on the chat that are work. Tasks left on a chat the person cancelled
+ * (`status: "cancelled"`) with no live run (no `activeRunId`, no `activityRunStatus`) are orphans: T3
+ * kept them on the row, but no process is behind them (seen 2026-11-30: two VMs kept up for days by
+ * such rows). Neither "settled" (a settle may come mid-run) nor "failed" (a failed parent may still
+ * wait on running subagents) is enough. Mirrored by `pendingBackgroundWork` in `scripts/watchdog.mjs`.
+ */
+export function pendingBackgroundTasks(row: Record<string, unknown>): Array<Record<string, unknown>> {
+  if (!Array.isArray(row.pendingBackgroundTasks)) return [];
+  if (row.status === "cancelled" && row.activeRunId == null && row.activityRunStatus == null) return [];
+  return row.pendingBackgroundTasks as Array<Record<string, unknown>>;
+}
+
 function hasPendingBackgroundWork(row: Record<string, unknown>): boolean {
-  const tasks = Array.isArray(row.pendingBackgroundTasks) ? (row.pendingBackgroundTasks as Array<Record<string, unknown>>) : [];
-  return tasks.some((task) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true));
+  return pendingBackgroundTasks(row).some((task) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true));
 }
 
 /**

@@ -49,6 +49,11 @@ describe("archive and settle recorded while a chat's VM sleeps (hub-asleep-comma
     expect(asleepRecordRefusal(idleRow({ status: "running", activeRunId: "run-2" }), archive)).not.toBeNull();
     expect(asleepRecordRefusal(idleRow({ pendingRuntimeRequest: { kind: "user_input" } }), settle)).not.toBeNull();
     expect(asleepRecordRefusal(idleRow({ pendingBackgroundTasks: [{ taskId: "t" }] }), settle)).not.toBeNull();
+    // Tasks left on a cancelled chat with no live run have no process behind them (2026-11-30)
+    expect(asleepRecordRefusal(idleRow({ status: "cancelled", pendingBackgroundTasks: [{ taskId: "exec:0#32f2" }] }), settle)).toBeNull();
+    expect(
+      asleepRecordRefusal(idleRow({ status: "cancelled", activityRunStatus: "running", pendingBackgroundTasks: [{ taskId: "t" }] }), settle),
+    ).not.toBeNull();
     expect(asleepRecordRefusal(idleRow({ archivedAt: NOW }), archive)).not.toBeNull();
     expect(asleepRecordRefusal(idleRow({ lineage: { relationshipToParent: "subagent" } }), archive)).not.toBeNull();
     expect(asleepRecordRefusal(idleRow(), { ...settle, expectedLatestRunId: "run-1" })).toBeNull();

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { waitsOnPerson } from "./hub-park-guard.ts";
+import { pendingBackgroundTasks, waitsOnPerson } from "./hub-park-guard.ts";
 
 /**
  * Thread records the Hub shows while a chat's VM boots: a shell thread (`orchestration.subscribeShell`)
@@ -449,7 +449,7 @@ export function wasStoppedMidRun(row: Record<string, unknown> | undefined): bool
     row.activeRunId != null ||
     row.activityRunStatus != null ||
     RUN_IN_PROGRESS.has(String(row.status)) ||
-    (Array.isArray(row.pendingBackgroundTasks) && row.pendingBackgroundTasks.some(isVmProcessTask));
+    pendingBackgroundTasks(row).some(isVmProcessTask);
   return live && !waitsOnPerson(row);
 }
 
