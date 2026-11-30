@@ -17,6 +17,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readdir, readFile, readlink } from "node:fs/promises";
 import { availableParallelism, homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -37,6 +38,17 @@ const DEFAULT_MIN_AVAILABLE_MEM_PCT = 15;
 const DEFAULT_MIN_LOAD_PER_CPU = 2.0;
 const DEFAULT_HIGH_LOAD_PER_CPU = 3.0;
 const DEFAULT_SUSTAIN_SECS = 180;
+// Health facts in the heartbeat (observational only: nothing here decides idle, sleep or archive)
+const CLK_TCK = 100;
+const PAGE_KB = 4;
+// The agent's helpers (sh, python3 -> cua-driver, node-MainThread) start within 1 s of it and idle forever
+const COMMAND_AFTER_SECS = 60;
+const HEALTH_MAX_CHATS = 20;
+const HEALTH_MAX_TASKS = 10;
+const HEALTH_TOP = 3;
+const HEALTH_TIMEOUT_MS = 20_000;
+// An older sample (a sleep gap, or heartbeats that did not go out) gives no CPU window
+const CPU_WINDOW_MAX_MS = 5 * 60_000;
 const LIVE_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
 const PERSON_EVENTS = [
@@ -88,6 +100,8 @@ let overloadedSince = null;
 let upsizeNotified = false;
 let lastUpsizeNotifyAttemptAt = 0;
 let wasAgentWorking = false;
+let procSample = null;
+let healthCollection = null;
 let eventCursor = null;
 
 const CPU_COUNT = availableParallelism();
@@ -336,6 +350,310 @@ function pendingBackgroundWork(t) {
   return t.pendingBackgroundTasks ?? [];
 }
 
+// ---- Health facts for the heartbeat ----
+// The Hub classifies them (src/hub-vm-health.ts) and only logs: they never change idle, sleep or archive.
+
+// `/proc/<pid>/stat`: comm sits in parentheses and may hold spaces or parentheses itself
+function parseProcStat(text) {
+  const open = text.indexOf("(");
+  const close = text.lastIndexOf(")");
+  if (open < 0 || close < open) return null;
+  const pid = Number(text.slice(0, open).trim());
+  // Fields from 3 (state) on; field n is rest[n - 3]
+  const rest = text.slice(close + 1).trim().split(/\s+/);
+  const ppid = Number(rest[1]);
+  const utime = Number(rest[11]);
+  const stime = Number(rest[12]);
+  const startTicks = Number(rest[19]);
+  const rssPages = Number(rest[21]);
+  if (![pid, ppid, utime, stime, startTicks, rssPages].every(Number.isFinite)) return null;
+  return {
+    pid,
+    ppid,
+    comm: text.slice(open + 1, close),
+    state: rest[0],
+    cpuTicks: utime + stime,
+    startTicks,
+    rssKb: rssPages * PAGE_KB,
+    cwd: null,
+  };
+}
+
+function parsePressure(text) {
+  const avg = (kind, window) => {
+    const m = new RegExp(`^${kind} .*\\bavg${window}=([\\d.]+)`, "m").exec(text);
+    return m ? Number(m[1]) : null;
+  };
+  const someAvg60 = avg("some", 60);
+  const someAvg300 = avg("some", 300);
+  if (someAvg60 === null || someAvg300 === null) return null;
+  return { someAvg60, someAvg300, fullAvg60: avg("full", 60), fullAvg300: avg("full", 300) };
+}
+
+// Mirrored by `redactCommand` in src/hub-vm-health.ts, which re-redacts on the Hub (keep both in step)
+const REDACTIONS = [[/\/home\/[^/\s]+\/\.t3\/worktrees\/[^/\s]+\/[^/\s]+(\/|(?=\s|$))/g, "<wt>$1"], [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1<redacted>@"], [/\b(Bearer)\s+\S+/gi, "$1 <redacted>"], [/(--[\w-]*(?:token|secret|password|passwd|key|auth)[\w-]*)(=|\s+)(?!<redacted>)\S+/gi, "$1$2<redacted>"], [/\b([a-z_][\w]*(?:token|secret|password|passwd|key|auth)[\w]*)=(?!<redacted>)\S+/gi, "$1=<redacted>"], [/[A-Za-z0-9+/_=-]{32,}/g, "<redacted>"]];
+
+function redactCommand(cmd) {
+  let out = String(cmd).slice(0, 4096);
+  for (const [re, replacement] of REDACTIONS) out = out.replace(re, replacement);
+  out = out.replace(/\s+/g, " ").trim();
+  return out.length > 80 ? `${out.slice(0, 80)}…` : out;
+}
+
+function procKey(p) {
+  return `${p.pid}:${p.startTicks}`;
+}
+
+// CPU seconds a process used since the previous sample; null without one. A process not in it started since.
+function procCpuSecs(p, prev) {
+  if (!prev) return null;
+  const before = prev.byKey.get(procKey(p)) ?? 0;
+  return Math.max(0, p.cpuTicks - before) / CLK_TCK;
+}
+
+function topEntry(p, prev, uptimeSecs) {
+  const cpu = procCpuSecs(p, prev);
+  return {
+    pid: p.pid,
+    comm: p.comm,
+    ageSecs: Math.max(0, Math.round(uptimeSecs - p.startTicks / CLK_TCK)),
+    cpuSecs: cpu === null ? null : Math.round(cpu * 10) / 10,
+    state: p.state,
+    rssMb: Math.round(p.rssKb / 1024),
+  };
+}
+
+// Highest CPU over the window first (total CPU when there is no previous sample)
+function rankByCpu(procs, prev, uptimeSecs, n) {
+  const score = (p) => (prev ? (procCpuSecs(p, prev) ?? 0) : p.cpuTicks);
+  return [...procs].sort((a, b) => score(b) - score(a)).slice(0, n).map((p) => topEntry(p, prev, uptimeSecs));
+}
+
+function isoAgeSecs(value, nowMs) {
+  const at = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(at) ? Math.max(0, Math.round((nowMs - at) / 1000)) : null;
+}
+
+/**
+ * Per live chat: its row's facts, its background tasks and the commands its agent runs. The agent is
+ * the topmost process whose cwd is the row's `worktreePath` (rows sharing a path, or several such
+ * processes, leave it unknown). Processes that are ancestors of another live path's processes (the
+ * T3 server running in the project root, say) are never an agent. The agent's descendants that
+ * started COMMAND_AFTER_SECS or more after it are commands; earlier ones are its helpers.
+ */
+function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs) {
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const children = new Map();
+  for (const p of procs) {
+    if (p.ppid === p.pid) continue;
+    const list = children.get(p.ppid);
+    if (list) list.push(p);
+    else children.set(p.ppid, [p]);
+  }
+  const rowsByPath = new Map();
+  for (const r of liveRows) {
+    if (typeof r.worktreePath === "string" && r.worktreePath) rowsByPath.set(r.worktreePath, (rowsByPath.get(r.worktreePath) ?? 0) + 1);
+  }
+  const notAgent = new Set();
+  const atPath = new Map();
+  for (const p of procs) {
+    if (!p.cwd || !rowsByPath.has(p.cwd)) continue;
+    const list = atPath.get(p.cwd);
+    if (list) list.push(p);
+    else atPath.set(p.cwd, [p]);
+    const seen = new Set([p.pid]);
+    for (let q = byPid.get(p.ppid); q && !seen.has(q.pid); q = byPid.get(q.ppid)) {
+      seen.add(q.pid);
+      if (q.cwd && q.cwd !== p.cwd && rowsByPath.has(q.cwd)) notAgent.add(q.pid);
+    }
+  }
+  const descendants = (root) => {
+    const out = [];
+    const seen = new Set([root.pid]);
+    const queue = [...(children.get(root.pid) ?? [])];
+    while (queue.length > 0) {
+      const p = queue.shift();
+      if (seen.has(p.pid)) continue;
+      seen.add(p.pid);
+      out.push(p);
+      queue.push(...(children.get(p.pid) ?? []));
+    }
+    return out;
+  };
+  const commandsOf = (row) => {
+    const path = typeof row.worktreePath === "string" ? row.worktreePath : "";
+    if (!path) return { unknown: "no-worktree" };
+    if ((rowsByPath.get(path) ?? 0) > 1) return { unknown: "shared-worktree" };
+    const here = atPath.get(path) ?? [];
+    if (here.length === 0) return { agentPid: null, agentComm: null, count: 0, dCount: 0, cpuSecs: prev ? 0 : null, top: [] };
+    const candidates = here.filter((p) => {
+      if (notAgent.has(p.pid)) return false;
+      const parent = byPid.get(p.ppid);
+      return !(parent && parent.cwd === path && !notAgent.has(parent.pid));
+    });
+    if (candidates.length !== 1) return { unknown: candidates.length === 0 ? "ambiguous-agent" : "several-agents" };
+    const agent = candidates[0];
+    const commands = descendants(agent).filter((p) => p.startTicks - agent.startTicks >= COMMAND_AFTER_SECS * CLK_TCK);
+    const cpu = prev ? commands.reduce((sum, p) => sum + (procCpuSecs(p, prev) ?? 0), 0) : null;
+    return {
+      agentPid: agent.pid,
+      agentComm: agent.comm,
+      count: commands.length,
+      dCount: commands.filter((p) => p.state === "D").length,
+      cpuSecs: cpu === null ? null : Math.round(cpu * 10) / 10,
+      top: rankByCpu(commands, prev, uptimeSecs, HEALTH_TOP),
+    };
+  };
+  const threadById = new Map(threads.map((t) => [t.id, t]));
+  const taskOf = (task) => {
+    const childThreadId = typeof task.childThreadId === "string" ? task.childThreadId : null;
+    const child = childThreadId ? threadById.get(childThreadId) : undefined;
+    return {
+      id: String(task.taskId ?? "").slice(0, 24),
+      kind: typeof task.kind === "string" ? task.kind : null,
+      awaited: task.awaited === true,
+      childThreadId,
+      child: child
+        ? {
+            status: child.status ?? null,
+            activeRun: child.activeRunId != null,
+            activityRunStatus: child.activityRunStatus ?? null,
+            updatedAgeSecs: isoAgeSecs(child.updatedAt, nowMs),
+          }
+        : null,
+    };
+  };
+  const chats = liveRows.slice(0, HEALTH_MAX_CHATS).map((r) => ({
+    threadId: r.id,
+    subagent: r.lineage?.relationshipToParent === "subagent",
+    status: r.status ?? null,
+    activityRunStatus: r.activityRunStatus ?? null,
+    updatedAgeSecs: isoAgeSecs(r.updatedAt, nowMs),
+    itemCount: typeof r.itemCount === "number" ? r.itemCount : null,
+    blockedOnThreadWait: r.blockedOnThreadWait === true,
+    tasks: pendingBackgroundWork(r).slice(0, HEALTH_MAX_TASKS).map(taskOf),
+    commands: commandsOf(r),
+  }));
+  return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length) };
+}
+
+function topProcesses(procs, prev, uptimeSecs, n) {
+  return rankByCpu(procs, prev, uptimeSecs, n);
+}
+
+function cpuSampleOf(procs, atMs) {
+  return { atMs, byKey: new Map(procs.map((p) => [procKey(p), p.cpuTicks])) };
+}
+
+// Async reads only: under memory pressure a /proc read can block, and the tick must keep running
+async function readProcs() {
+  const uptimeSecs = Number((await readFile("/proc/uptime", "utf8")).trim().split(/\s+/)[0]);
+  const procs = [];
+  for (const name of await readdir("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    let p = null;
+    try {
+      p = parseProcStat(await readFile(`/proc/${name}/stat`, "utf8"));
+    } catch {
+      continue; // exited
+    }
+    if (!p) continue;
+    try {
+      p.cwd = await readlink(`/proc/${name}/cwd`);
+    } catch {
+      p.cwd = null; // not ours, or exited
+    }
+    procs.push(p);
+  }
+  return { uptimeSecs, procs };
+}
+
+// Read only for the few processes reported: `cmdline` takes the target's memory lock
+async function readCommandLine(pid, comm) {
+  try {
+    const raw = (await readFile(`/proc/${pid}/cmdline`, "utf8")).replaceAll("\0", " ").trim();
+    return redactCommand(raw || `[${comm}]`);
+  } catch {
+    return redactCommand(`[${comm}]`);
+  }
+}
+
+async function readVmFacts() {
+  const mem = readMemInfo();
+  const load1 = readLoadAvg();
+  let io = null;
+  try {
+    io = parsePressure(await readFile("/proc/pressure/io", "utf8"));
+  } catch {
+    // no PSI on this kernel
+  }
+  return {
+    cpus: CPU_COUNT,
+    load1PerCpu: load1 === null || CPU_COUNT <= 0 ? null : Math.round((load1 / CPU_COUNT) * 100) / 100,
+    memAvailPct: mem && mem.totalKb > 0 ? Math.round((mem.availableKb / mem.totalKb) * 1000) / 10 : null,
+    io,
+  };
+}
+
+// `shell` null: T3's shell is unavailable, so VM facts and the top processes VM-wide instead of chats
+async function collectHealth(shell, nowMs) {
+  const vm = await readVmFacts();
+  const { uptimeSecs, procs } = await readProcs();
+  const prev = procSample && nowMs - procSample.atMs <= CPU_WINDOW_MAX_MS ? procSample : null;
+  procSample = cpuSampleOf(procs, nowMs);
+  const windowSecs = prev ? Math.round((nowMs - prev.atMs) / 1000) : null;
+  if (!shell) {
+    const top = topProcesses(procs, prev, uptimeSecs, HEALTH_TOP);
+    for (const t of top) t.cmd = await readCommandLine(t.pid, t.comm);
+    return { v: 1, windowSecs, vm, top };
+  }
+  const { chats, chatsOmitted } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs);
+  for (const chat of chats) {
+    for (const t of chat.commands.top ?? []) t.cmd = await readCommandLine(t.pid, t.comm);
+  }
+  return { v: 1, windowSecs, vm, chats, ...(chatsOmitted > 0 ? { chatsOmitted } : {}) };
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The heartbeat, at most once per HEARTBEAT_EVERY_MS and never awaited by the tick. Health facts are
+ * best effort: a failed or slow collection sends the heartbeat without them, and a collection still
+ * pending (a hung /proc read) is not started again until it settles.
+ */
+function maybeSendHeartbeat(now, shell) {
+  if (now - lastHeartbeatAt < HEARTBEAT_EVERY_MS) return;
+  lastHeartbeatAt = now;
+  const base = shell
+    ? { activeThreads: shell.activeTopLevelCount, liveAgents: shell.liveAgentCount, cpuLoad: Number(cpuLoad.toFixed(2)) }
+    : { shellUnavailable: true, cpuLoad: Number(cpuLoad.toFixed(2)) };
+  void (async () => {
+    let health = null;
+    if (!healthCollection) {
+      const run = Promise.resolve().then(() => collectHealth(shell, now));
+      healthCollection = run;
+      const clear = () => {
+        if (healthCollection === run) healthCollection = null;
+      };
+      run.then(clear, clear);
+      try {
+        health = await withTimeout(run, HEALTH_TIMEOUT_MS);
+      } catch (err) {
+        logThrottled("health", "health facts unavailable:", err?.message ?? String(err));
+      }
+    }
+    await notifySentinel("heartbeat", health ? { ...base, health } : base);
+  })().catch(() => {});
+}
+
 async function inspectShell() {
   const res = await fetch(`${T3_ORIGIN}/api/orchestration/shell`, {
     headers: {
@@ -369,6 +687,8 @@ async function inspectShell() {
     activeTopLevelCount: activeTopLevel.length,
     liveAgentCount: liveAgents.length,
     waitingOnPersonCount: waitingOnPerson.length,
+    threads,
+    liveRows: liveAgents,
   };
 }
 
@@ -435,6 +755,7 @@ async function tick() {
     lastActivityAt = now;
     lastUsedAt = now;
     overloadedSince = null;
+    procSample = null;
   }
   lastTickAt = now;
 
@@ -458,6 +779,8 @@ async function tick() {
     shellFailingSince ??= now;
     // An overloaded VM often freezes T3's SQLite: evaluate memory/load/OOM pressure before returning.
     await checkOverload(now);
+    // A saturated VM times this fetch out: keep the heartbeat going, with VM facts instead of chats
+    maybeSendHeartbeat(now, null);
     // Billing backstop: if T3 server stays unreachable/incompatible for 20m, stop self
     if (now - shellFailingSince >= MAX_SHELL_FAIL_MS) {
       await notifySentinel("idle", { reason: "t3-unreachable" });
@@ -474,14 +797,7 @@ async function tick() {
   }
 
   // Periodic heartbeat so sentinel knows VM is healthy and alive
-  if (now - lastHeartbeatAt >= HEARTBEAT_EVERY_MS) {
-    lastHeartbeatAt = now;
-    void notifySentinel("heartbeat", {
-      activeThreads: shell.activeTopLevelCount,
-      liveAgents: shell.liveAgentCount,
-      cpuLoad: Number(cpuLoad.toFixed(2)),
-    });
-  }
+  maybeSendHeartbeat(now, shell);
 
   const workingNow = shell.liveAgentCount > 0;
   if (wasAgentWorking && !workingNow) {
