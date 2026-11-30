@@ -1088,6 +1088,8 @@ export class HubServer {
     string,
     { fromSize: string; toSize: string; trigger: string; continueThreadIds: Set<string> }
   >();
+  /** Chats whose upsize continue is being sent: a Stop then goes to the VM (the continue may already run). */
+  private readonly upsizeContinuesInFlight = new Set<string>();
   private readonly wakeListeners = new Set<HubWakeListener>();
   /** Pause retries for VMs a failed wake left running. */
   private readonly pauseRetries = new Map<string, ReturnType<typeof setTimeout>>();
@@ -6701,7 +6703,7 @@ export class HubServer {
   private cancelUpsizeContinue(threadId: string): boolean {
     const sbId = this.threadToSandbox.get(threadId);
     const continues = sbId ? this.upsizeProgress.get(sbId)?.continueThreadIds : undefined;
-    if (!sbId || !continues?.delete(threadId)) return false;
+    if (!sbId || this.upsizeContinuesInFlight.has(threadId) || !continues?.delete(threadId)) return false;
     console.log(`[hub] chat ${threadId} stopped while ${sbId} scales: it will not be continued`);
     this.broadcastServedRow(threadId);
     if (this.liveLocalThreadSubs(threadId).length > 0) {
@@ -6832,6 +6834,7 @@ export class HubServer {
             createdBy: "agent",
             creationSource: "mcp",
           };
+          this.upsizeContinuesInFlight.add(threadId);
           try {
             const exit = await bridge.callUnary("orchestration.dispatchCommand", command, 60_000);
             if (exit._tag === "Success") {
@@ -6846,6 +6849,8 @@ export class HubServer {
             const reason = err instanceof Error ? err.message : String(err);
             continueErrors[threadId] = reason;
             console.warn(`[hub] auto-continue dispatch failed for thread ${threadId} on ${sandboxId}: ${reason}`);
+          } finally {
+            this.upsizeContinuesInFlight.delete(threadId);
           }
           continueThreadIds.delete(threadId);
           // Refused: shown as the VM shows it (its run ended) right away. Sent: the VM's own row (its new

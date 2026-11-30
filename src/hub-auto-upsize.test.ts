@@ -396,6 +396,8 @@ function startFakeVm() {
   const dispatches: Array<Record<string, unknown>> = [];
   /** While set, a `message.dispatch` is answered only once it resolves (the VM is slow to take it). */
   const ctl: { dispatchGate: Promise<void> | null } = { dispatchGate: null };
+  /** Every `orchestration.dispatchCommand` type the VM got, in order. */
+  const commandTypes: string[] = [];
   const failDispatches = new Set<string>();
   const threads: Array<Record<string, unknown>> = [];
   const server = Bun.serve({
@@ -416,6 +418,7 @@ function startFakeVm() {
         }
         if (frame._tag !== "Request" || !frame.tag) return;
         const id = frame.id!;
+        if (frame.tag === "orchestration.dispatchCommand") commandTypes.push(String(frame.payload?.type));
         if (frame.tag === "orchestration.subscribeShell") {
           ws.send(JSON.stringify({
             _tag: "Chunk",
@@ -455,7 +458,7 @@ function startFakeVm() {
     },
   });
   cleanups.push(() => server.stop(true));
-  return { server, url: `http://127.0.0.1:${server.port}`, dispatches, failDispatches, ctl, threads };
+  return { server, url: `http://127.0.0.1:${server.port}`, dispatches, failDispatches, ctl, threads, commandTypes };
 }
 
 function threadRow(threadId: string, projectId: string, live: boolean, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -739,6 +742,42 @@ describe("a chat whose VM scales stays Working (served preparing, not interrupte
     expect(rowsOf("thread-a").some((r) => r.status === "interrupted")).toBe(false);
   });
 
+  test("a message sent while the VM scales (a steer, as the app sends to a preparing run) is held and delivered once it is up", async () => {
+    const { handle, boat, vm, cfg } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const client = await connectHubClient(handle, cfg);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    expect(served(handle, "thread-live").status).toBe("preparing");
+
+    // The composer of a chat shown preparing steers (`resolveComposerDispatchMode`); T3 starts it as a
+    // new turn when no run is active (`resolveDeliveryIntent`)
+    const steer = {
+      type: "message.dispatch",
+      commandId: "cmd-steer",
+      createdBy: "user",
+      creationSource: "web",
+      threadId: "thread-live",
+      messageId: "msg-steer",
+      text: "Also check the logs",
+      attachments: [],
+      deliveryIntent: "steer",
+      dispatchMode: { type: "start_immediately" },
+    };
+    client.request("send", "orchestration.dispatchCommand", steer);
+    expect((await client.exitOf("send"))._tag).toBe("Success");
+    expect(boat.resumed).toEqual([]);
+    expect(served(handle, "thread-live").status).toBe("preparing");
+
+    resume.open();
+    expect((await upsize).ok).toBe(true);
+    await waitFor(() => vm.dispatches.some((d) => d.messageId === "msg-steer"));
+    expect(vm.dispatches.find((d) => d.messageId === "msg-steer")).toMatchObject({ deliveryIntent: "steer", text: "Also check the logs" });
+    expect(boat.resumed).toHaveLength(1);
+  });
+
   test("Stop while the VM scales cancels that chat's continue: answered at once, shown interrupted, never continued", async () => {
     const { handle, boat, vm, cfg } = await setupHub();
     const projectId = handle.state.getHub()!.projectIds["my-app"];
@@ -765,7 +804,31 @@ describe("a chat whose VM scales stays Working (served preparing, not interrupte
     const result = await upsize;
     expect(result.ok && result.continuedThreadIds).toEqual(["thread-other"]);
     expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-other"]);
+    expect(vm.commandTypes).not.toContain("run.interrupt");
   });
+});
+
+test("Stop while that chat's continue is being sent goes to the VM (the continue may already run there)", async () => {
+  const { handle, boat, vm, cfg } = await setupHub();
+  seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+  const client = await connectHubClient(handle, cfg);
+  const dispatch = gate();
+  vm.ctl.dispatchGate = dispatch.promise;
+  const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+  await waitFor(() => vm.dispatches.length === 1);
+  client.request("stop", "orchestration.dispatchCommand", {
+    type: "run.interrupt",
+    commandId: "cmd-stop-late",
+    threadId: "thread-live",
+    runId: "run-thread-live",
+  });
+  // Forwarded to the VM, which answers it (the Hub does not claim to have cancelled a continue it is sending)
+  expect((await client.exitOf("stop"))._tag).toBe("Success");
+  expect(vm.commandTypes).toContain("run.interrupt");
+  dispatch.open();
+  const result = await upsize;
+  expect(result.ok && result.continuedThreadIds).toEqual(["thread-live"]);
+  expect(boat.resumed).toHaveLength(1);
 });
 
 describe("watchdog autoUpsize propagation", () => {
