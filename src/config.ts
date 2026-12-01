@@ -282,6 +282,12 @@ export interface LlmProxyConfig {
   upstreamUrl: string;
   /** Real upstream API key/token — stays strictly on sentinel; VMs receive a per-sandbox ephemeral token! */
   upstreamApiKey: string;
+  /**
+   * Also route Codex through this proxy: VMs get a `~/.codex/config.toml` whose model provider is the
+   * proxy (Responses API) with the per-sandbox token. Needs an upstream that serves `/v1/responses`
+   * (e.g. CLIProxyAPI).
+   */
+  codex?: boolean;
 }
 
 export interface UpstreamMcpServerConfig {
@@ -701,6 +707,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       host: requireString(parsed.llmProxy.host, "llmProxy.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
       upstreamUrl: requireString(parsed.llmProxy.upstreamUrl, "llmProxy.upstreamUrl").replace(/\/+$/, ""),
       upstreamApiKey: requireSecret(parsed.llmProxy.upstreamApiKey, "llmProxy.upstreamApiKey"),
+      ...((parsed.llmProxy as { codex?: unknown }).codex === true ? { codex: true } : {}),
     };
   }
 

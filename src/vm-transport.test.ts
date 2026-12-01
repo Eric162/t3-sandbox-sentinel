@@ -51,3 +51,19 @@ describe("vmTransport", () => {
     expect(() => load("vmTransport:\n  type: carrier-pigeon\n")).toThrow("vmTransport.type");
   });
 });
+
+describe("codex via the LLM proxy", () => {
+  test("config.toml points Codex at the proxy with the VM's token", async () => {
+    const { codexProxyConfigToml } = await import("./codex-config.ts");
+    const toml = codexProxyConfigToml("http://llm.t3e.test:18787/", "t3llm_abc");
+    expect(toml).toContain('model_provider = "t3s"');
+    expect(toml).toContain('base_url = "http://llm.t3e.test:18787/v1"');
+    expect(toml).toContain('wire_api = "responses"');
+    expect(toml).toContain('experimental_bearer_token = "t3llm_abc"');
+  });
+
+  test("llmProxy.codex is opt-in", () => {
+    expect(load("").llmProxy?.codex).toBeUndefined();
+    expect(load("").llmProxy).toBeDefined();
+  });
+});

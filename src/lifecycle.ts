@@ -9,6 +9,7 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/types.ts";
+import { codexProxyConfigToml } from "./codex-config.ts";
 import { resolveGitIdentity, resolveKlavLlmRouting, vmFacingHosts, vmFacingUrl, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
 import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
@@ -1328,6 +1329,10 @@ export class LifecycleManager {
         : {}),
       ...(!llmProxyActive && klavRouting?.anthropicProfile ? { klavAnthropicProfile: klavRouting.anthropicProfile } : {}),
     });
+    const codexConfig =
+      this.config.llmProxy?.codex && llmToken
+        ? codexProxyConfigToml(vmFacingUrl(this.config, this.config.llmProxy.host), llmToken)
+        : null;
     const mcpServersManifest =
       this.config.mcpProxy && mcpToken && Object.keys(this.config.mcpProxy.servers).length > 0
         ? JSON.stringify(buildVmMcpServersManifest(this.config.mcpProxy, mcpToken, vmFacingUrl(this.config, this.config.mcpProxy.host)), null, 2)
@@ -1373,6 +1378,7 @@ export class LifecycleManager {
         staged,
         bootSecrets,
         claudeSettings,
+        codexConfig,
         mcpServersManifest,
         extraFiles: syncDiff?.changed ?? [],
         removedFiles: syncDiff?.removed ?? [],
@@ -1392,6 +1398,7 @@ export class LifecycleManager {
       injected = await this.uploadProvisionFilesOneByOne(sandboxId, {
         bootSecrets,
         claudeSettings,
+        codexConfig,
         mcpServersManifest,
         extraFiles: syncDiff?.changed ?? [],
         removedFiles: syncDiff?.removed ?? [],
@@ -1599,6 +1606,7 @@ export class LifecycleManager {
       staged: StagedCredential[];
       bootSecrets: string;
       claudeSettings: string | null;
+      codexConfig: string | null;
       mcpServersManifest: string | null;
       extraFiles: BundleFile[];
       removedFiles: string[];
@@ -1632,6 +1640,9 @@ export class LifecycleManager {
     files.push({ source: encode(input.bootSecrets), dest: "~/.t3-sentinel/boot-secrets.json", mode: "600" });
     if (input.claudeSettings !== null) {
       files.push({ source: encode(input.claudeSettings), dest: "~/.claude/settings.json", mode: "600", forceMode: "600" });
+    }
+    if (input.codexConfig !== null) {
+      files.push({ source: encode(input.codexConfig), dest: "~/.codex/config.toml", mode: "600", forceMode: "600" });
     }
     if (input.mcpServersManifest !== null) {
       files.push({ source: encode(input.mcpServersManifest), dest: "~/.t3-sentinel/mcp-servers.json", mode: "600", forceMode: "600" });
@@ -1699,6 +1710,7 @@ export class LifecycleManager {
     input: {
       bootSecrets: string;
       claudeSettings: string | null;
+      codexConfig: string | null;
       mcpServersManifest: string | null;
       extraFiles: BundleFile[];
       removedFiles: string[];
@@ -1743,6 +1755,14 @@ export class LifecycleManager {
         await this.boat.execOk(sandboxId, "mkdir -p ~/.claude", 30);
         await this.boat.upload(sandboxId, claudeSettingsPath, "~/.claude/settings.json");
         await this.boat.execOk(sandboxId, "chmod 600 ~/.claude/settings.json", 30);
+      }
+
+      if (input.codexConfig !== null) {
+        const codexPath = join(tmpDir, "codex-config.toml");
+        writeFileSync(codexPath, input.codexConfig, { mode: 0o600 });
+        await this.boat.execOk(sandboxId, "mkdir -p ~/.codex", 30);
+        await this.boat.upload(sandboxId, codexPath, "~/.codex/config.toml");
+        await this.boat.execOk(sandboxId, "chmod 600 ~/.codex/config.toml", 30);
       }
 
       if (input.mcpServersManifest !== null) {
