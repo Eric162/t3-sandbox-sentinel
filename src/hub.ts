@@ -4868,14 +4868,6 @@ export class HubServer {
     return (sbId ? this.state.getHubSandbox(sbId) : undefined)?.phase === "sleeping";
   }
 
-  /**
-   * A chat's sidebar row as the Hub serves it. A run its stopped VM was in the middle of is shown
-   * ended, as the VM itself shows it once it wakes (T3 restarts and the run is dead), so the app sends
-   * a new message instead of waiting on a turn that will never finish. A chat launched over a peer
-   * link with `delegatedFrom` carries that provenance so T3 nests it under its parent in the sidebar.
-   * The stored row is unchanged so parking and close guards keep treating the VM's top-level chat as
-   * its own (not a sub-thread of another chat on the same VM).
-   */
   /** `getThreadTitles` / `getThreadLinkMetadata` answered from sidebar rows; unknown chats are omitted, as T3 does. */
   private threadLookupFromShells(tag: string, threadIds: readonly string[]): Record<string, unknown> {
     const out: Record<string, unknown> = {};
@@ -4890,6 +4882,14 @@ export class HubServer {
     return out;
   }
 
+  /**
+   * A chat's sidebar row as the Hub serves it. A run its stopped VM was in the middle of is shown
+   * ended, as the VM itself shows it once it wakes (T3 restarts and the run is dead), so the app sends
+   * a new message instead of waiting on a turn that will never finish. A chat launched over a peer
+   * link with `delegatedFrom` carries that provenance so T3 nests it under its parent in the sidebar.
+   * The stored row is unchanged so parking and close guards keep treating the VM's top-level chat as
+   * its own (not a sub-thread of another chat on the same VM).
+   */
   private servedShellRow(threadId: string, row: Record<string, unknown>): Record<string, unknown> {
     let base = this.vmIsStopped(threadId) && wasStoppedMidRun(row) ? withStoppedRunShell(row) : row;
     // A turn starts as soon as the VM is up (also in the window after it is, before the VM takes it):
