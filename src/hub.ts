@@ -1059,6 +1059,23 @@ function parkSleepReason(request: HubParkRequest): string {
   return request.trigger.startsWith("MCP t3_thread_organize") ? MCP_SETTLED_PARK_SLEEP_REASON : SETTLED_PARK_SLEEP_REASON;
 }
 
+/** A provider entry the client accepts before any VM has reported real provider statuses. */
+export function fallbackProvider(driver: string, models: { slug: string; name: string }[]): Record<string, unknown> {
+  return {
+    instanceId: driver,
+    driver,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: new Date().toISOString(),
+    models: models.map((m) => ({ ...m, isCustom: false, capabilities: null })),
+    slashCommands: [],
+    skills: [],
+  };
+}
+
 export class HubServer {
   private readonly auth = new SlotAuth();
   private readonly bridges = new Map<string, HubVmBridge>();
@@ -2083,23 +2100,14 @@ export class HubServer {
       keybindingsConfigPath: "/home/user/.t3/userdata/keybindings.json",
       keybindings: [],
       issues: [],
+      // Placeholders until a VM reports the real list. Every model needs `capabilities`
+      // (nullable but required): the client silently drops a provider whose model lacks it.
       providers: [
-        {
-          instanceId: "claudeAgent",
-          driver: "claudeAgent",
-          enabled: true,
-          installed: true,
-          version: "2.0.0",
-          status: "ready",
-          auth: { status: "authenticated" },
-          checkedAt: new Date().toISOString(),
-          models: [
-            { slug: "claude-opus-5-5", name: "Opus 5.5", isCustom: false },
-            { slug: "claude-sonnet-4-6", name: "Sonnet 4.6", isCustom: false },
-          ],
-          slashCommands: [],
-          skills: [],
-        },
+        fallbackProvider("claudeAgent", [
+          { slug: "claude-opus-5-5", name: "Opus 5.5" },
+          { slug: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+        ]),
+        ...(this.config.llmProxy?.codex ? [fallbackProvider("codex", [{ slug: "gpt-5.5", name: "GPT-5.5" }])] : []),
       ],
       availableEditors: [],
       // Required by the client's ServerConfig; the Hub exports no telemetry

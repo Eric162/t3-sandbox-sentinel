@@ -67,3 +67,11 @@ describe("codex via the LLM proxy", () => {
     expect(load("").llmProxy).toBeDefined();
   });
 });
+
+describe("hub fallback providers", () => {
+  test("every model carries the capabilities key the client requires", async () => {
+    const { fallbackProvider } = await import("./hub.ts");
+    const p = fallbackProvider("codex", [{ slug: "gpt-5.5", name: "GPT-5.5" }]) as { models: Record<string, unknown>[] };
+    expect(p.models.every((m) => "capabilities" in m)).toBe(true);
+  });
+});
