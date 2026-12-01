@@ -1257,6 +1257,11 @@ export class LifecycleManager {
     beforeBoot?: Promise<unknown>;
     /** Omit syncDirs from this provisioning pass (wake paths refresh them separately as non-fatal). */
     skipSyncDirs?: boolean;
+    /**
+     * Exact T3 version to run, overriding `t3.version`: a woken VM is moved to the version fresh chats
+     * get (`provision-base.sh` installs it only when the VM's own differs).
+     */
+    t3Version?: string;
   }): Promise<{
     descriptor?: Record<string, unknown>;
     authSession?: Record<string, unknown>;
@@ -1426,7 +1431,7 @@ export class LifecycleManager {
       await this.boat.execOk(sandboxId, project.bootCmd, 180);
     }
 
-    const resolvedT3Version = await this.provisionT3Version();
+    const resolvedT3Version = opts.t3Version ?? (await this.provisionT3Version());
     const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
     const envVars = [
       `T3_VERSION=${shellQuote(resolvedT3Version)}`,

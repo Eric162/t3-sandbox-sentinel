@@ -6371,10 +6371,12 @@ export class HubServer {
       const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
-      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize);
+      const wakeT3Version = this.config.t3.autoUpdateOnWake ? this.wakeT3Version() : undefined;
+      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || wakeT3Version);
       if (needsVmProvision) {
         step = "provision-vm";
-        // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
+        // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state
+        // and, with `t3.autoUpdateOnWake`, moves T3 to the version fresh chats get.
         await this.lifecycle.provisionStandaloneVm({
           sandboxId,
           watchdogSlotKey: `hub:${sandboxId}`,
@@ -6388,6 +6390,7 @@ export class HubServer {
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
           skipSyncDirs: true,
+          t3Version: wakeT3Version,
         });
       }
 
@@ -7989,6 +7992,18 @@ export class HubServer {
     if (target === "base") return true;
     const baseBake = this.state.getBake("base");
     return !baseBake || bake.bakedAt >= baseBake.bakedAt;
+  }
+
+  /**
+   * The T3 version a woken VM should run: the one fresh chats get. An exact `t3.version` (set by a
+   * self-update too), else the version the base snapshot was baked with, else `latest` (the channel's
+   * newest, which on nightly can be ahead of the app).
+   */
+  wakeT3Version(): string {
+    const configured = this.config.t3.version;
+    if (configured && configured !== "latest") return configured;
+    const baked = this.state.getBake("base")?.t3Version?.replace(/^t3 v/, "").trim();
+    return baked && baked !== "unknown" ? baked : "latest";
   }
 
   /** Makes the descriptor (and so the `subscribeServerLifecycle` replay) report this version. */

@@ -862,6 +862,43 @@ describe("watchdog autoUpsize propagation", () => {
   });
 });
 
+describe("t3.autoUpdateOnWake", () => {
+  const provisionScript = (boat: MiniBoatClient) => boat.execScripts.filter((c) => c.includes("provision-base.sh")).at(-1);
+  async function wakeWith(patch: (cfg: SentinelConfig) => void, bakedVersion?: string) {
+    const setup = await setupHub((c) => {
+      c.boat.autoUpsize = undefined;
+      patch(c);
+    });
+    if (bakedVersion) setup.handle.state.setBake("base", { snapshot: "base-t3", t3Version: bakedVersion, bakedAt: new Date().toISOString() });
+    setup.handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await setup.handle.hub!.wakeHubSandbox("sb-1");
+    return setup;
+  }
+
+  test("a woken VM is moved to the version fresh chats get", async () => {
+    const { boat } = await wakeWith((c) => {
+      c.t3 = { ...c.t3, version: "latest", channel: "nightly", autoUpdateOnWake: true };
+    }, "t3 v0.1.14-nightly.20261130.5508");
+    const script = provisionScript(boat);
+    expect(script).toContain("T3_VERSION='0.1.14-nightly.20261130.5508'");
+    expect(script).not.toContain("T3_SKIP_LATEST_UPDATE");
+  });
+
+  test("an exact t3.version wins over the baked one", async () => {
+    const { boat } = await wakeWith((c) => {
+      c.t3 = { ...c.t3, version: "0.1.15", autoUpdateOnWake: true };
+    }, "t3 v0.1.14");
+    expect(provisionScript(boat)).toContain("T3_VERSION='0.1.15'");
+  });
+
+  test("off by default: a wake with nothing to refresh does not reprovision", async () => {
+    const { boat } = await wakeWith(() => {}, "t3 v0.1.14");
+    expect(provisionScript(boat)).toBeUndefined();
+  });
+});
+
 describe("Hub automatic sandbox upsize", () => {
   test("overloaded event stops, persists the new size, resumes the same sandbox, and continues only interrupted top-level chats", async () => {
     const { handle, boat, vm, cfg, dir } = await setupHub();
