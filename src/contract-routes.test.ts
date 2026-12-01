@@ -36,3 +36,19 @@ describe("contract routing", () => {
     expect(chatThreadIdOf("future.rpc", { threadId: "t5" })).toBe("t5");
   });
 });
+
+/**
+ * Every RPC whose payload can name several chats, and how the Hub handles it. When a regenerated
+ * contracts/t3-routes.json adds one, this fails: route it in hub.ts, then add it here.
+ */
+const MULTI_CHAT_RPCS: Record<string, string> = {
+  "orchestration.dispatchCommand": "own handler; context records only reference other chats",
+  "orchestration.launchThread": "own handler; context records only reference other chats",
+  "orchestration.getThreadTitles": "answered from the Hub's sidebar rows",
+  "orchestration.getThreadLinkMetadata": "answered from the Hub's sidebar rows",
+  "server.reportClientActivity": "answered by the Hub",
+};
+
+test("every multi-chat RPC in the contracts has a Hub route", () => {
+  expect(multiThreadRpcs()).toEqual(Object.keys(MULTI_CHAT_RPCS).sort());
+});
