@@ -1469,6 +1469,7 @@ export class LifecycleManager {
     }
     if (bootAcpAgents.length > 0) envVars.push(`T3_PREPARE_ACP_AGENTS=${shellQuote(bootAcpAgents.join(","))}`);
     if (bootProviders.length > 0) envVars.push(`T3_INSTALL_PROVIDERS=${shellQuote(bootProviders.join(","))}`);
+    if (this.config.t3.updateProviderClis === false) envVars.push("T3_UPDATE_PROVIDER_CLIS=0");
     if (project && project.registerProject !== false) {
       envVars.push(`PROJECT_WORKDIR=${shellQuote(project.workdir)}`);
       envVars.push(`PROJECT_TITLE=${shellQuote(projectName)}`);

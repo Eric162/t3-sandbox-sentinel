@@ -78,6 +78,7 @@ import {
   type VmRunLoad,
 } from "./hub-providers.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
+import { maskSelfUpdatingAdvisories } from "./provider-advisory.ts";
 import { defaultBranchOfRefs, fallbackVcsRefs, isVcsRefsResult, templateVcsRefs } from "./vcs-refs.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
@@ -2083,6 +2084,7 @@ export class HubServer {
             };
       return {
         ...cached,
+        ...(this.config.t3.updateProviderClis !== false ? { providers: maskSelfUpdatingAdvisories(cached.providers) } : {}),
         environment: desc,
         auth: cachedAuth,
       };
@@ -2881,7 +2883,13 @@ export class HubServer {
     if (tag === "server.refreshProviders") {
       const forwarded = await this.forwardRefreshProviders(payload);
       if (forwarded) {
-        sendRpcExitSuccess(ws, reqId, forwarded);
+        sendRpcExitSuccess(
+          ws,
+          reqId,
+          this.config.t3.updateProviderClis !== false
+            ? { ...forwarded, providers: maskSelfUpdatingAdvisories(forwarded.providers) }
+            : forwarded,
+        );
         return;
       }
       const cfg = this.buildHubServerConfig();

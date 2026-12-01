@@ -489,6 +489,8 @@ export interface SentinelConfig {
     prepareAcpAgents?: string[];
     /** Optional managed provider instance IDs to pre-install into `baseSnapshot` during `bake base` (e.g. ["antigravity"]); every bake verifies them. */
     installProviders?: string[];
+    /** Refresh provider CLIs (Claude, Codex) to latest on every VM boot and wake, and hide stale "update available" advisories (default true). */
+    updateProviderClis?: boolean;
     /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
     preinstallBrowser?: boolean;
     /**
@@ -603,6 +605,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     settingsFile: parsed.t3?.settingsFile ? resolve(parsed.t3.settingsFile) : undefined,
     prepareAcpAgents: Array.isArray(parsed.t3?.prepareAcpAgents) ? parsed.t3.prepareAcpAgents.map(String) : undefined,
     installProviders: Array.isArray(parsed.t3?.installProviders) ? parsed.t3.installProviders.map(String) : undefined,
+    updateProviderClis: parsed.t3?.updateProviderClis === false ? false : undefined,
     preinstallBrowser: parsed.t3?.preinstallBrowser === true,
     persistProviderSessions: Array.isArray(parsed.t3?.persistProviderSessions)
       ? parsed.t3.persistProviderSessions.map((id) => {
