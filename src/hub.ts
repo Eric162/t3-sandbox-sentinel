@@ -150,7 +150,7 @@ import {
 } from "./hub-wake.ts";
 import { BakeCancelledError, type LifecycleManager, type WatchdogEventPayload } from "./lifecycle.ts";
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
-import { contractChatThreadId } from "./contract-routes.ts";
+import { contractChatThreadId, contractThreadIds } from "./contract-routes.ts";
 import {
   buildAutoProjectConfig,
   countsTowardHubLimit,
@@ -2944,6 +2944,13 @@ export class HubServer {
       return;
     }
 
+    // 4b. Lookups that name several chats: each lives on its own VM, so one VM would only answer for
+    //     its own. The Hub's sidebar rows cover every chat (asleep too) without waking anything.
+    if (tag === "orchestration.getThreadTitles" || tag === "orchestration.getThreadLinkMetadata") {
+      sendRpcExitSuccess(ws, reqId, this.threadLookupFromShells(tag, contractThreadIds(tag, payload)));
+      return;
+    }
+
     // 5. Thread-scoped RPCs (`orchestration.subscribeThread`, `terminal.*`, etc.)
     if (THREAD_ROUTED_METHODS.has(tag) || THREAD_ROUTED_PREFIXES.some((p) => tag.startsWith(p))) {
       const tid = extractThreadId(payload);
@@ -4869,6 +4876,20 @@ export class HubServer {
    * The stored row is unchanged so parking and close guards keep treating the VM's top-level chat as
    * its own (not a sub-thread of another chat on the same VM).
    */
+  /** `getThreadTitles` / `getThreadLinkMetadata` answered from sidebar rows; unknown chats are omitted, as T3 does. */
+  private threadLookupFromShells(tag: string, threadIds: readonly string[]): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const tid of threadIds) {
+      const row = this.threadShells.get(tid);
+      if (!row || typeof row.title !== "string") continue;
+      out[tid] =
+        tag === "orchestration.getThreadTitles"
+          ? row.title
+          : { title: row.title, projectId: typeof row.projectId === "string" ? row.projectId : null };
+    }
+    return out;
+  }
+
   private servedShellRow(threadId: string, row: Record<string, unknown>): Record<string, unknown> {
     let base = this.vmIsStopped(threadId) && wasStoppedMidRun(row) ? withStoppedRunShell(row) : row;
     // A turn starts as soon as the VM is up (also in the window after it is, before the VM takes it):

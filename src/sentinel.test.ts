@@ -4012,6 +4012,26 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(record.wakeFailure ?? null).toBeNull();
     });
 
+    test("thread titles for chats on different VMs come from the Hub, without waking a parked VM", async () => {
+      const { boat, handle, client } = await parkedChat("park-titles", { vms: 2 });
+      expect(exitOf(await launchAnother(client, handle, "thread-q"))._tag).toBe("Success");
+      await client.waitForFrame(shellThreadUpdate("thread-q", (t) => t.status === "running"));
+      const rows = await shellThreads(client, "shell-titles");
+      const titleOf = (id: string) => rows.find((t) => t.id === id)?.title;
+      const ids = ["thread-p", "thread-q", "thread-unknown"];
+      client.request("titles", "orchestration.getThreadTitles", { threadIds: ids });
+      client.request("meta", "orchestration.getThreadLinkMetadata", { threadIds: ids });
+      const titles = await exitFrame(client, "titles");
+      expect((titles.exit as { value: unknown }).value).toEqual({ "thread-p": titleOf("thread-p"), "thread-q": titleOf("thread-q") });
+      if (t3Contracts) expect(t3Contracts.decodeFrame("orchestration.getThreadTitles", titles)).toEqual([{ ok: true }]);
+      const meta = await exitFrame(client, "meta");
+      const value = (meta.exit as { value: Record<string, { title: string; projectId: string | null }> }).value;
+      expect(Object.keys(value).sort()).toEqual(["thread-p", "thread-q"]);
+      expect(value["thread-p"].projectId).toBe(hubProjectIdOf(handle));
+      if (t3Contracts) expect(t3Contracts.decodeFrame("orchestration.getThreadLinkMetadata", meta)).toEqual([{ ok: true }]);
+      expect(boat.resumed).toEqual([]);
+    });
+
     test("opening a parked chat serves its cached history and never wakes its VM", async () => {
       const { boat, handle, client, vm, sandboxId } = await parkedChat("park-open");
       const seenBefore = vm.seenMethods.length;
