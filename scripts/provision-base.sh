@@ -155,6 +155,7 @@ trap '[ -n "$child" ] && kill "$child" 2>/dev/null; exit 0' TERM INT
 while true; do
   mkdir -p "$(dirname "$log")"
   (
+    if [ -d "$HOME/.npm-global/bin" ]; then PATH="$HOME/.npm-global/bin:$PATH"; export PATH; fi
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
     exec 9>&- "${cmd[@]}"
@@ -213,6 +214,33 @@ sup_child_alive() {
   child="$(cat "$(sup_childfile "$1")" 2>/dev/null || true)"
   [ -n "$child" ] && kill -0 "$child" 2>/dev/null
 }
+
+# --- Provider CLIs in a user-owned npm prefix ---
+# Some images (Daytona's) keep global npm packages in a root-owned /usr/local, so T3's own provider
+# update (`npm i -g`) fails with EACCES. Global installs move to ~/.npm-global, ahead on PATH, and
+# the provider CLIs are refreshed there in the background on every boot and wake so a VM reports
+# current versions without slowing the boot. T3_UPDATE_PROVIDER_CLIS=0 skips the refresh.
+npm_user_prefix="$HOME/.npm-global"
+if command -v npm >/dev/null 2>&1 && [ ! -w "$(npm prefix -g 2>/dev/null || echo /)/lib" ]; then
+  mkdir -p "$npm_user_prefix/bin" "$npm_user_prefix/lib"
+  npm config set prefix "$npm_user_prefix" >/dev/null 2>&1 || true
+  for rc in "$HOME/.profile" "$HOME/.bashrc"; do
+    # shellcheck disable=SC2016 # expanded by the login shell
+    grep -qs '.npm-global/bin' "$rc" || echo 'export PATH="$HOME/.npm-global/bin:$PATH"' >>"$rc"
+  done
+fi
+if [ -d "$npm_user_prefix/bin" ]; then
+  case ":$PATH:" in *":$npm_user_prefix/bin:"*) ;; *) export PATH="$npm_user_prefix/bin:$PATH" ;; esac
+  if [ "$BAKE_CLEAN" != "1" ] && [ "${T3_UPDATE_PROVIDER_CLIS:-1}" = "1" ]; then
+    provider_pkgs=()
+    command -v claude >/dev/null 2>&1 && provider_pkgs+=("@anthropic-ai/claude-code@latest")
+    command -v codex >/dev/null 2>&1 && provider_pkgs+=("@openai/codex@latest")
+    if [ "${#provider_pkgs[@]}" -gt 0 ]; then
+      nohup setsid npm i -g --no-fund --no-audit "${provider_pkgs[@]}" \
+        >"$sentinel_dir/provider-cli-update.log" 2>&1 </dev/null &
+    fi
+  fi
+fi
 
 # --- T3 service (systemd unit or supervisor loop) ---
 t3_service_install() {
