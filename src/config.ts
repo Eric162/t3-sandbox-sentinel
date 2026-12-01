@@ -375,6 +375,21 @@ export type SandboxProviderConfig =
       sentinelLabel?: string;
     }
   | {
+      /** Daytona (daytona.io) sandboxes over the REST/toolbox APIs. Boots from a Daytona snapshot; T3 installs at boot. */
+      type: "daytona";
+      /** Resolved API key (`provider.apiKey`, else env `DAYTONA_API_KEY`); empty when neither is set. */
+      apiKey: string;
+      apiUrl?: string;
+      /** Daytona snapshot chat VMs boot from (default `t3e-base`). */
+      snapshot?: string;
+      /** Sentinel size name -> Daytona snapshot (sizes are fixed per snapshot on Daytona). */
+      sizeSnapshots?: Record<string, string>;
+      /** Region: `us` or `eu`. */
+      target?: string;
+      /** Label value separating several Sentinels in one Daytona org. */
+      instance?: string;
+    }
+  | {
       /** Celesto (celesto.ai) cloud computers over the REST API. No snapshots: T3 installs at boot. */
       type: "celesto";
       /** Resolved API key (`provider.apiKey`, else env `CELESTO_API_KEY`); empty when neither is set. */
@@ -784,6 +799,22 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         options: parsed.provider.options,
         sizeMap: parsed.provider.sizeMap,
         sentinelLabel: parsed.provider.sentinelLabel,
+      };
+    } else if (parsed.provider.type === "daytona") {
+      const raw = parsed.provider as Record<string, unknown>;
+      const str = (v: unknown) => (typeof v === "string" && v.trim() && !/^\$\{[A-Z0-9_]+\}$/.test(v.trim()) ? v.trim() : undefined);
+      const sizeSnapshots =
+        raw.sizeSnapshots && typeof raw.sizeSnapshots === "object"
+          ? Object.fromEntries(Object.entries(raw.sizeSnapshots as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+          : undefined;
+      provider = {
+        type: "daytona",
+        apiKey: str(raw.apiKey) ?? (process.env.DAYTONA_API_KEY ?? "").trim(),
+        ...(str(raw.apiUrl) ?? process.env.DAYTONA_API_URL?.trim() ? { apiUrl: str(raw.apiUrl) ?? process.env.DAYTONA_API_URL!.trim() } : {}),
+        ...(str(raw.snapshot) ? { snapshot: str(raw.snapshot) } : {}),
+        ...(sizeSnapshots ? { sizeSnapshots } : {}),
+        ...(str(raw.target) ? { target: str(raw.target) } : {}),
+        ...(str(raw.instance) ? { instance: str(raw.instance) } : {}),
       };
     } else if (parsed.provider.type === "celesto") {
       const raw = parsed.provider as Record<string, unknown>;

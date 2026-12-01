@@ -4,12 +4,14 @@ import type { SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
 import { CelestoProvider } from "./celesto.ts";
+import { DaytonaProvider } from "./daytona.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
 
 export { BoatApiProvider, type BoatApiProviderOptions } from "./boat-api.ts";
 export { BoatProvider } from "./boat.ts";
 export { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider, type CelestoProviderOptions } from "./celesto.ts";
+export { DAYTONA_MISSING_KEY_MESSAGE, DaytonaProvider, type DaytonaProviderOptions } from "./daytona.ts";
 export { SandboxSdkProvider, type ExternalSdkProviderLike, type SandboxSdkProviderConfig } from "./sandbox-sdk.ts";
 export {
   asSandboxProvider,
@@ -81,6 +83,16 @@ export function createSandboxProvider(
       templateId: prov.templateId,
       user: prov.user,
       sizeMap: prov.sizeMap,
+    });
+  }
+  if (prov.type === "daytona") {
+    return new DaytonaProvider({
+      apiKey: prov.apiKey,
+      apiUrl: prov.apiUrl,
+      snapshot: prov.snapshot,
+      sizeSnapshots: prov.sizeSnapshots,
+      target: prov.target,
+      instance: prov.instance,
     });
   }
   throw new Error(`Unsupported sandbox provider type: "${String((prov as { type?: unknown }).type)}"`);

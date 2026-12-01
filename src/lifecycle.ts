@@ -1896,6 +1896,7 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
   const provider = config.provider;
   if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
   if (provider.type === "celesto") return ".celesto.ai";
+  if (provider.type === "daytona") return ".daytonaproxy01.net";
   if (provider.type === "sandbox-sdk") {
     const known: Record<string, string> = {
       e2b: ".e2b.app",
