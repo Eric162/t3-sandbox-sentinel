@@ -150,6 +150,7 @@ import {
 } from "./hub-wake.ts";
 import { BakeCancelledError, type LifecycleManager, type WatchdogEventPayload } from "./lifecycle.ts";
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
+import { contractChatThreadId } from "./contract-routes.ts";
 import {
   buildAutoProjectConfig,
   countsTowardHubLimit,
@@ -8792,7 +8793,13 @@ const NON_CHAT_THREAD_ID_METHODS = new Set(["peerLinks.subscribeThread", "peerLi
 
 /** The chat a request belongs to, for RPCs without an explicit route; null for one that names no chat. */
 export function chatThreadIdOf(tag: string, payload: unknown): string | null {
-  if (NON_CHAT_THREAD_ID_METHODS.has(tag) || NON_CHAT_THREAD_ID_PREFIXES.some((p) => tag.startsWith(p))) return null;
+  // A linked environment's thread is a real ThreadId, just not one of ours: the contract can't tell
+  if (NON_CHAT_THREAD_ID_METHODS.has(tag)) return null;
+  // T3's contracts say which fields are chat IDs (a PR review `threadId` is not one)
+  const fromContract = contractChatThreadId(tag, payload);
+  if (fromContract !== undefined) return fromContract;
+  // A tag newer than the bundled contracts: fall back to field names
+  if (NON_CHAT_THREAD_ID_PREFIXES.some((p) => tag.startsWith(p))) return null;
   return extractThreadId(payload);
 }
 
