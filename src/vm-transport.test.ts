@@ -1,0 +1,53 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, vmFacingHosts, vmFacingUrl } from "./config.ts";
+import { buildVmMcpServersManifest } from "./mcp-proxy.ts";
+
+const yaml = (extra: string) => `
+domain: t3e.test
+controlHost: ctrl.t3e.test
+controlSecret: test-secret-0123456789abcdef
+listenPort: 8787
+stateDir: ./data
+llmProxy:
+  host: llm.t3e.test
+  upstreamUrl: http://127.0.0.1:8317
+  upstreamApiKey: k
+hub:
+  host: hub.localhost
+  label: Local
+  maxSandboxes: 2
+wakePolicy: manual
+slots: []
+projects: {}
+${extra}
+`;
+const load = (extra: string) => {
+  const dir = mkdtempSync(join(tmpdir(), "t3s-vmtransport-"));
+  writeFileSync(join(dir, "sentinel.yaml"), yaml(extra));
+  return loadConfig(join(dir, "sentinel.yaml"));
+};
+
+describe("vmTransport", () => {
+  test("default: VMs use public HTTPS", () => {
+    const cfg = load("");
+    expect(cfg.vmTransport).toBeUndefined();
+    expect(vmFacingUrl(cfg, "llm.t3e.test")).toBe("https://llm.t3e.test");
+  });
+
+  test("tailcat: VMs use the local forward with Sentinel's hostnames", () => {
+    const cfg = load("vmTransport:\n  type: tailcat\n  hubAddr: tcABC\n");
+    expect(cfg.vmTransport).toEqual({ type: "tailcat", hubAddr: "tcABC", localPort: 18787, hubPort: 8787 });
+    expect(vmFacingUrl(cfg, cfg.controlHost)).toBe("http://ctrl.t3e.test:18787");
+    expect(vmFacingHosts(cfg)).toEqual(["ctrl.t3e.test", "llm.t3e.test"]);
+    expect(buildVmMcpServersManifest({ host: "mcp.t3e.test", servers: { a: { url: "https://x" } } }, "t", vmFacingUrl(cfg, "mcp.t3e.test"))[0]!.url).toBe(
+      "http://mcp.t3e.test:18787/a",
+    );
+  });
+
+  test("unknown transport is rejected", () => {
+    expect(() => load("vmTransport:\n  type: carrier-pigeon\n")).toThrow("vmTransport.type");
+  });
+});

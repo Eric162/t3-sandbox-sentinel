@@ -543,6 +543,8 @@ export interface SentinelConfig {
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
+  /** How VMs reach this Sentinel (watchdog, LLM/MCP proxies). Default: public HTTPS on each host. */
+  vmTransport?: VmTransportConfig;
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
   provider?: SandboxProviderConfig;
   /** Optional link security hardening (Cloudflare Access JWT verification + rate limiting). */
@@ -987,6 +989,24 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
+  let vmTransport: VmTransportConfig | undefined;
+  const rawTransport = (parsed as { vmTransport?: Record<string, unknown> }).vmTransport;
+  if (rawTransport && rawTransport.type === "tailcat") {
+    const port = (v: unknown, def: number, name: string) => {
+      if (v === undefined || v === null) return def;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 65535) throw new Error(`Config "${name}" must be a port number`);
+      return v;
+    };
+    vmTransport = {
+      type: "tailcat",
+      hubAddr: requireString(rawTransport.hubAddr, "vmTransport.hubAddr"),
+      localPort: port(rawTransport.localPort, 18787, "vmTransport.localPort"),
+      hubPort: port(rawTransport.hubPort, listenPort, "vmTransport.hubPort"),
+    };
+  } else if (rawTransport) {
+    throw new Error(`Unsupported vmTransport.type "${String(rawTransport.type)}"`);
+  }
+
   return {
     domain,
     controlHost,
@@ -1001,6 +1021,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     llmProxy,
     mcpProxy,
     hub,
+    ...(vmTransport ? { vmTransport } : {}),
     provider,
     selfUpdate,
     agentConfig,
@@ -1173,4 +1194,30 @@ function requireSecret(val: unknown, name: string): string {
     throw new Error(`Config "${name}" references unset environment variable ${s}`);
   }
   return s;
+}
+
+/**
+ * VMs reach Sentinel over tailcat instead of public HTTPS: each VM runs `tailcat forward` to
+ * `hubAddr` (published on this host by `tailcat serve <hubPort>`) and maps Sentinel's hostnames to
+ * 127.0.0.1, so requests keep their Host header and Sentinel's host routing still works.
+ */
+export interface VmTransportConfig {
+  type: "tailcat";
+  /** This host's tailcat address (`tc...`), from `tailcat serve`. */
+  hubAddr: string;
+  /** Port the VM listens on for the forward (default 18787). */
+  localPort: number;
+  /** Sentinel's port on this host that tailcat serves (default `listenPort`). */
+  hubPort: number;
+}
+
+/** Base URL a VM uses to reach one of Sentinel's hosts (watchdog, LLM proxy, MCP proxy). */
+export function vmFacingUrl(config: Pick<SentinelConfig, "vmTransport">, host: string): string {
+  const t = config.vmTransport;
+  return t?.type === "tailcat" ? `http://${host}:${t.localPort}` : `https://${host}`;
+}
+
+/** Hostnames a VM must resolve to 127.0.0.1 under the tailcat transport. */
+export function vmFacingHosts(config: SentinelConfig): string[] {
+  return [config.controlHost, config.llmProxy?.host, config.mcpProxy?.host].filter((h): h is string => !!h);
 }

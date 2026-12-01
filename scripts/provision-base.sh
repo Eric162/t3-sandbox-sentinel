@@ -254,6 +254,30 @@ t3_services_stop() {
   fi
 }
 
+# --- Optional tailcat transport (vmTransport: tailcat) ---
+# The VM reaches Sentinel (watchdog, LLM/MCP proxies) through `tailcat forward` to the Sentinel host's
+# tailcat address instead of public HTTPS. Sentinel's hostnames resolve to 127.0.0.1 so requests keep
+# their Host header. Supervised in every mode; the loop re-adds the hosts entries before each start
+# because container runtimes may rewrite /etc/hosts on restart.
+if [ -n "${T3_TAILCAT_HUB:-}" ]; then
+  tc_bin="$(command -v tailcat || true)"
+  if [ -z "$tc_bin" ]; then
+    tc_ver="${T3_TAILCAT_VERSION:-0.8.0}"
+    case "$(uname -m)" in x86_64) tc_arch=amd64 ;; aarch64 | arm64) tc_arch=arm64 ;; *) tc_arch="$(uname -m)" ;; esac
+    mkdir -p "$HOME/.local/bin"
+    curl -fsSL "https://github.com/tailscale/tailcat/releases/download/v${tc_ver}/tailcat_${tc_ver}_linux_${tc_arch}.tar.gz" |
+      tar -xz -C "$HOME/.local/bin" tailcat
+    tc_bin="$HOME/.local/bin/tailcat"
+  fi
+  # shellcheck disable=SC2016 # expanded by the supervisor's bash -c
+  tc_loop='for h in $T3_TAILCAT_HOSTS; do grep -qE "^127\.0\.0\.1[[:space:]](.*[[:space:]])?$h([[:space:]]|\$)" /etc/hosts || echo "127.0.0.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; done; exec "$0" forward --key=new "$T3_TAILCAT_HUB" "$T3_TAILCAT_PORT:$T3_TAILCAT_HUB_PORT"'
+  write_supervisor tailcat "$sentinel_dir/tailcat.log" env \
+    T3_TAILCAT_HOSTS="${T3_TAILCAT_HOSTS:-}" T3_TAILCAT_HUB="$T3_TAILCAT_HUB" \
+    T3_TAILCAT_PORT="${T3_TAILCAT_PORT:-18787}" T3_TAILCAT_HUB_PORT="${T3_TAILCAT_HUB_PORT:-8080}" \
+    bash -c "$tc_loop" "$tc_bin"
+  sup_restart tailcat
+fi
+
 restart_t3=0
 t3_binary_changed=0
 installed_ver="$("$t3" --version 2>/dev/null || true)"

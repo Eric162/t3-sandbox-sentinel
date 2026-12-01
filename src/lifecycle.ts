@@ -9,7 +9,7 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/types.ts";
-import { resolveGitIdentity, resolveKlavLlmRouting, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
+import { resolveGitIdentity, resolveKlavLlmRouting, vmFacingHosts, vmFacingUrl, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
 import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
 import {
@@ -85,6 +85,8 @@ export interface AgentFilesSyncResult {
 
 export interface ClaudeSettingsInput {
   llmProxyHost?: string;
+  /** Base URL VMs use for the LLM proxy (e.g. through tailcat); defaults to `https://<llmProxyHost>`. */
+  llmProxyUrl?: string;
   llmToken?: string | null;
   klavAnthropicProfile?: string;
 }
@@ -96,7 +98,7 @@ export function buildClaudeSettingsJson(input: ClaudeSettingsInput): string | nu
     CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1",
   };
   if (input.llmProxyHost && input.llmToken) {
-    env.ANTHROPIC_BASE_URL = `https://${input.llmProxyHost}`;
+    env.ANTHROPIC_BASE_URL = input.llmProxyUrl ?? `https://${input.llmProxyHost}`;
     env.ANTHROPIC_AUTH_TOKEN = input.llmToken;
   } else if (input.klavAnthropicProfile) {
     env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${KLAV_FORWARD_PORT}/${input.klavAnthropicProfile}`;
@@ -1296,7 +1298,7 @@ export class LifecycleManager {
       {
         slot: watchdogSlotKey,
         sandboxId,
-        callbackUrl: `https://${this.config.controlHost}/internal/watchdog`,
+        callbackUrl: `${vmFacingUrl(this.config, this.config.controlHost)}/internal/watchdog`,
         watchdogSecret,
         sleepAfterSecs: this.config.boat.sleepAfterSecs,
         archiveGraceSecs: this.config.boat.archiveGraceSecs,
@@ -1317,12 +1319,18 @@ export class LifecycleManager {
       );
     }
     const claudeSettings = buildClaudeSettingsJson({
-      ...(llmProxyActive ? { llmProxyHost: this.config.llmProxy!.host, llmToken } : {}),
+      ...(llmProxyActive
+        ? {
+            llmProxyHost: this.config.llmProxy!.host,
+            llmProxyUrl: vmFacingUrl(this.config, this.config.llmProxy!.host),
+            llmToken,
+          }
+        : {}),
       ...(!llmProxyActive && klavRouting?.anthropicProfile ? { klavAnthropicProfile: klavRouting.anthropicProfile } : {}),
     });
     const mcpServersManifest =
       this.config.mcpProxy && mcpToken && Object.keys(this.config.mcpProxy.servers).length > 0
-        ? JSON.stringify(buildVmMcpServersManifest(this.config.mcpProxy, mcpToken), null, 2)
+        ? JSON.stringify(buildVmMcpServersManifest(this.config.mcpProxy, mcpToken, vmFacingUrl(this.config, this.config.mcpProxy.host)), null, 2)
         : null;
     const syncDirs = this.config.boat.syncDirs ?? [];
     const syncScan = !opts.skipSyncDirs && syncDirs.length > 0 ? scanSyncDirs(syncDirs) : null;
@@ -1445,6 +1453,13 @@ export class LifecycleManager {
     }
     const bootAcpAgents = opts.installProviderRuntimes ? (this.config.t3.prepareAcpAgents ?? []) : [];
     const bootProviders = opts.installProviderRuntimes ? (this.config.t3.installProviders ?? []) : [];
+    if (this.config.vmTransport?.type === "tailcat") {
+      const t = this.config.vmTransport;
+      envVars.push(`T3_TAILCAT_HUB=${shellQuote(t.hubAddr)}`);
+      envVars.push(`T3_TAILCAT_PORT=${t.localPort}`);
+      envVars.push(`T3_TAILCAT_HUB_PORT=${t.hubPort}`);
+      envVars.push(`T3_TAILCAT_HOSTS=${shellQuote(vmFacingHosts(this.config).join(" "))}`);
+    }
     if (bootAcpAgents.length > 0) envVars.push(`T3_PREPARE_ACP_AGENTS=${shellQuote(bootAcpAgents.join(","))}`);
     if (bootProviders.length > 0) envVars.push(`T3_INSTALL_PROVIDERS=${shellQuote(bootProviders.join(","))}`);
     if (project && project.registerProject !== false) {
