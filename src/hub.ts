@@ -1469,7 +1469,7 @@ export class HubServer {
       project: sb.project,
       phase: sb.phase,
       size: sb.size,
-      canUpsize: !!upsize && sb.size !== upsize.to && !sb.upsizedAt,
+      canUpsize: !!upsize && this.boat.resizable !== false && sb.size !== upsize.to && !sb.upsizedAt,
       lastHeartbeatAt: sb.lastHeartbeatAt,
     };
   }
@@ -6857,6 +6857,9 @@ export class HubServer {
     }
     if (!hasCapability(this.boat, "pause") || !this.boat.pause || !this.boat.resume) {
       return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" does not support pause/resume` };
+    }
+    if (this.boat.resizable === false) {
+      return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" cannot change a sandbox's size` };
     }
     if (initial.size === targetSize) return { ok: false, skipped: "already-target-size" };
     if (!opts.force && initial.upsizedAt) return { ok: false, skipped: "already-upsized" };

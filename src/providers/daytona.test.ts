@@ -95,9 +95,29 @@ describe("DaytonaProvider", () => {
     expect((await p.info(id)).state).toBe("stopped");
     expect(await p.resume(id, "default")).toBe("resumed");
     expect((await p.info(id)).state).toBe("running");
-    verdict = "t3s-resume:missing";
-    expect(await p.resume(id, "default")).toBe("data_expired");
+    // Only a sandbox that is gone counts as expired (the Hub deletes expired sandboxes)
     expect(await p.resume("gone", "default")).toBe("data_expired");
+    f.sandboxes.get(id)!.state = "destroyed";
+    expect(await p.resume(id, "default")).toBe("data_expired");
+  });
+
+  test("resume keeps sandboxes it cannot wake: error state and missing supervisors fail, not expire", async () => {
+    let verdict = "t3s-resume:missing";
+    const f = fakeDaytona({ execResult: (cmd) => ({ exitCode: 0, result: cmd.includes("supervisor.sh") ? verdict : "" }) });
+    const p = make(f);
+    const id = await p.create({ name: "x", size: "default" });
+    await expect(p.resume(id, "default")).rejects.toThrow("no supervisor scripts");
+    f.sandboxes.get(id)!.state = "error";
+    await expect(p.resume(id, "default")).rejects.toThrow("its disk is kept");
+    f.sandboxes.get(id)!.state = "build_failed";
+    await expect(p.resume(id, "default")).rejects.toThrow("is build_failed");
+    expect(f.calls.filter((c) => c.startsWith("DELETE"))).toEqual([]);
+    expect(f.sandboxes.has(id)).toBe(true);
+    verdict = "t3s-resume:ok";
+  });
+
+  test("declares that resume cannot change a sandbox's size", () => {
+    expect(make(fakeDaytona()).resizable).toBe(false);
   });
 
   test("exec reports exit codes; execOk throws on failure", async () => {

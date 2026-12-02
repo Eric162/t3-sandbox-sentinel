@@ -79,6 +79,8 @@ export class DaytonaHttpError extends Error {
 export class DaytonaProvider implements SandboxProvider {
   readonly name = "daytona";
   readonly capabilities: ReadonlySet<ProviderCapability> = new Set<ProviderCapability>(["pause", "private-preview"]);
+  /** Daytona fixes CPU, memory and disk on the snapshot: a stop/start cannot change them. */
+  readonly resizable = false;
 
   readonly user = DAYTONA_DEFAULT_USER;
   readonly home = `/home/${DAYTONA_DEFAULT_USER}`;
@@ -256,7 +258,14 @@ export class DaytonaProvider implements SandboxProvider {
       if (err instanceof DaytonaHttpError && err.status === 404) return "data_expired";
       throw err;
     }
-    if (state === "destroyed" || state === "destroying" || state === "error" || state === "build_failed") return "data_expired";
+    // Only a sandbox that is gone has lost its disk. `error` / `build_failed` can be transient and
+    // the disk may still be there: fail the wake (the Hub retries with backoff) instead of reporting
+    // it expired, which makes the Hub delete the sandbox.
+    if (state === "destroyed" || state === "destroying") return "data_expired";
+    if (state === "error" || state === "build_failed") {
+      const sb = await this.get(id).catch(() => null);
+      throw new Error(`daytona sandbox ${id} is ${state}${sb?.errorReason ? ` (${sb.errorReason})` : ""}; not resuming it, its disk is kept`);
+    }
     if (state !== "started") {
       if (state === "stopping") await this.waitForState(id, ["stopped", "archived"], 180_000, `stop ${id}`);
       if (state !== "starting" && state !== "restoring") {
@@ -266,7 +275,8 @@ export class DaytonaProvider implements SandboxProvider {
       await this.waitForState(id, ["started"], 600_000, `start ${id}`);
     }
     // Processes died with the stop: relaunch the supervisor loops (each one is flock-guarded, so
-    // this is a no-op for any still running). No supervisor scripts means it was never provisioned.
+    // this is a no-op for any still running). No supervisor scripts means provisioning never
+    // finished; the disk still exists, so that is a failed wake, not an expired sandbox.
     const check = await this.exec(
       id,
       'shopt -s nullglob; set -- ~/.t3-sentinel/*-supervisor.sh; ' +
@@ -278,7 +288,7 @@ export class DaytonaProvider implements SandboxProvider {
     );
     const verdict = check.stdout.match(/t3s-resume:(ok|missing|slow)/)?.[1];
     if (verdict === "ok" || verdict === "slow") return "resumed";
-    if (verdict === "missing") return "data_expired";
+    if (verdict === "missing") throw new Error(`daytona sandbox ${id} has no supervisor scripts (provisioning never finished); not resuming it`);
     throw new Error(`daytona resume check on ${id} gave no verdict (exit ${check.exitCode})`);
   }
 

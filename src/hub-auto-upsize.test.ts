@@ -950,6 +950,19 @@ describe("Hub automatic sandbox upsize", () => {
     expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-live"]);
   });
 
+  test("a provider that cannot resize is never stopped for an upsize (Daytona)", async () => {
+    const { handle, boat } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const provider = (handle.hub as unknown as { boat: { resizable?: boolean } }).boat;
+    Object.defineProperty(provider, "resizable", { value: false });
+    const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(result).toMatchObject({ ok: false, skipped: "unsupported-provider" });
+    expect(boat.stopped).toEqual([]);
+    expect(boat.resumed).toEqual([]);
+    expect(handle.state.getHubSandbox("sb-1")?.size).toBe("large");
+    expect(handle.state.getHubSandbox("sb-1")?.upsizedAt).toBeFalsy();
+  });
+
   test("autoContinue false performs the resize without dispatching a continuation", async () => {
     const { handle, boat, vm } = await setupHub((cfg) => {
       cfg.boat.autoUpsize = { to: "xlarge", autoContinue: false, sustainSecs: 5 };
