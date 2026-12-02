@@ -297,8 +297,20 @@ if [ -n "${T3_TAILCAT_HUB:-}" ]; then
       tar -xz -C "$HOME/.local/bin" tailcat
     tc_bin="$HOME/.local/bin/tailcat"
   fi
+  # The forward keeps listening after the Hub's `tailcat serve` restarts, but its tunnel is dead and
+  # every request hangs. A probe through the tunnel every 20s ends the loop after 3 straight
+  # failures (no HTTP response at all) so the supervisor starts a fresh forward.
   # shellcheck disable=SC2016 # expanded by the supervisor's bash -c
-  tc_loop='for h in $T3_TAILCAT_HOSTS; do grep -qE "^127\.0\.0\.1[[:space:]](.*[[:space:]])?$h([[:space:]]|\$)" /etc/hosts || echo "127.0.0.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; done; exec "$0" forward --key=new "$T3_TAILCAT_HUB" "$T3_TAILCAT_PORT:$T3_TAILCAT_HUB_PORT"'
+  tc_loop='for h in $T3_TAILCAT_HOSTS; do grep -qE "^127\.0\.0\.1[[:space:]](.*[[:space:]])?$h([[:space:]]|\$)" /etc/hosts || echo "127.0.0.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; done
+"$0" forward --key=new "$T3_TAILCAT_HUB" "$T3_TAILCAT_PORT:$T3_TAILCAT_HUB_PORT" & fwd=$!
+trap "kill $fwd 2>/dev/null" EXIT TERM INT
+probe_host="${T3_TAILCAT_HOSTS%% *}"; fails=0; sleep 15
+while kill -0 "$fwd" 2>/dev/null; do
+  code="$(curl -s -m 8 -o /dev/null -w "%{http_code}" -H "Host: ${probe_host:-localhost}" "http://127.0.0.1:$T3_TAILCAT_PORT/health" || true)"
+  if [ "${code:-000}" = "000" ]; then fails=$((fails + 1)); else fails=0; fi
+  if [ "$fails" -ge 3 ]; then echo "[tailcat] Hub unreachable through the tunnel 3 times; reconnecting" >&2; break; fi
+  sleep 20
+done'
   write_supervisor tailcat "$sentinel_dir/tailcat.log" env \
     T3_TAILCAT_HOSTS="${T3_TAILCAT_HOSTS:-}" T3_TAILCAT_HUB="$T3_TAILCAT_HUB" \
     T3_TAILCAT_PORT="${T3_TAILCAT_PORT:-18787}" T3_TAILCAT_HUB_PORT="${T3_TAILCAT_HUB_PORT:-8080}" \
