@@ -60,6 +60,14 @@ export interface SpawnResult {
   launchError: string | null;
 }
 
+export interface AgentFilesSyncResult {
+  manifest: SyncedFilesManifest;
+  unchanged: boolean;
+  changed: number;
+  removed: number;
+  totalFiles: number;
+}
+
 export interface ClaudeSettingsInput {
   llmProxyHost?: string;
   llmToken?: string | null;
@@ -421,6 +429,7 @@ export class LifecycleManager {
             s.t3ProjectId = null;
             s.upstreamUrl = null;
             s.upstreamToken = null;
+            s.syncManifest = undefined;
             s.phase = "empty";
             s.lastError = msg;
           });
@@ -471,6 +480,7 @@ export class LifecycleManager {
             s.t3ProjectId = null;
             s.upstreamUrl = null;
             s.upstreamToken = null;
+            s.syncManifest = undefined;
             s.project = null;
             s.snapshot = null;
             s.phase = "empty";
@@ -490,10 +500,29 @@ export class LifecycleManager {
           nextKlavAgent = prov.agentName;
         }
 
+        const syncBaseline = current.syncManifest;
         if (this.config.t3.autoUpdateOnWake || !current.upstreamToken) {
           const wdSecret = current.watchdogSecret ?? randomToken(32);
-          await this.provisionRunningVm(slotName, sandboxId, project, wdSecret, current.llmToken, !current.upstreamToken);
+          await this.provisionRunningVm(
+            slotName,
+            sandboxId,
+            project,
+            wdSecret,
+            current.llmToken,
+            !current.upstreamToken,
+            false,
+            false,
+            undefined,
+            null,
+            true,
+          );
         }
+        await this.syncAgentFilesToSandbox(sandboxId, syncBaseline).catch((err) => {
+          console.warn(
+            `[sync-dirs] wake sync failed for ${sandboxId}; continuing wake with the sandbox's existing files:`,
+            err instanceof Error ? err.message : err,
+          );
+        });
 
         const endpoint = await this.boat.exposePort(sandboxId, 3773, {
           visibility: this.config.boat.hostVisibility,
@@ -570,6 +599,7 @@ export class LifecycleManager {
         s.klavAgentName = null;
         s.upstreamUrl = null;
         s.upstreamToken = null;
+        s.syncManifest = undefined;
         s.sleepingSince = null;
       });
     }
@@ -604,6 +634,7 @@ export class LifecycleManager {
       s.upstreamUrl = null;
       s.upstreamHeaders = null;
       s.upstreamToken = null;
+      s.syncManifest = undefined;
       s.phase = "empty";
       s.createdAt = null;
       s.lastHeartbeatAt = null;
@@ -1058,6 +1089,7 @@ export class LifecycleManager {
           s.t3ProjectId = null;
           s.upstreamUrl = null;
           s.upstreamToken = null;
+          s.syncManifest = undefined;
           s.project = null;
           s.snapshot = null;
           s.phase = "empty";
@@ -1171,6 +1203,8 @@ export class LifecycleManager {
      * runs while the files upload and the repo syncs; its rejection fails provisioning.
      */
     beforeBoot?: Promise<unknown>;
+    /** Omit syncDirs from this provisioning pass (wake paths refresh them separately as non-fatal). */
+    skipSyncDirs?: boolean;
   }): Promise<{
     descriptor?: Record<string, unknown>;
     authSession?: Record<string, unknown>;
@@ -1185,6 +1219,8 @@ export class LifecycleManager {
     uploadMs?: number;
     /** How long provisioning waited on `beforeBoot` (Klav still running after the files were placed). */
     klavWaitMs?: number;
+    /** Current host `boat.syncDirs` manifest once its delta was placed in this VM. */
+    syncManifest?: SyncedFilesManifest;
   }> {
     const { sandboxId, watchdogSlotKey, environmentId, label, projectName, project, watchdogSecret, llmToken, mcpToken, mintToken } = opts;
     // Stored sign-ins are only staged on providers with a file transfer (`download`): elsewhere the
@@ -1232,10 +1268,8 @@ export class LifecycleManager {
         ? JSON.stringify(buildVmMcpServersManifest(this.config.mcpProxy, mcpToken), null, 2)
         : null;
     const syncDirs = this.config.boat.syncDirs ?? [];
-    const syncDiff =
-      syncDirs.length > 0
-        ? diffSyncDirs(scanSyncDirs(syncDirs), this.state.getBake("base")?.syncManifest)
-        : null;
+    const syncScan = !opts.skipSyncDirs && syncDirs.length > 0 ? scanSyncDirs(syncDirs) : null;
+    const syncDiff = syncScan ? diffSyncDirs(syncScan, this.state.getBake("base")?.syncManifest) : null;
     if (syncDiff) {
       if (syncDiff.unchanged && syncDiff.totalFiles > 0) {
         console.log(`[sync-dirs] ${sandboxId}: unchanged (${syncDiff.totalFiles} files in snapshot; 0 bytes uploaded)`);
@@ -1373,8 +1407,79 @@ export class LifecycleManager {
       injectedProviderSessions: [...injected],
       uploadMs,
       klavWaitMs,
+      ...(syncScan ? { syncManifest: syncScan.manifest } : {}),
       ...(repoSync ? { repoSync, repoSyncMs } : {}),
     };
+  }
+
+  /**
+   * Lightweight `boat.syncDirs` refresh for an already provisioned sandbox. The delta is calculated
+   * against that sandbox's own manifest when present (falling back to the base bake manifest for
+   * pre-existing state), uploads only changed files plus deletions, and records the resulting manifest
+   * on the sandbox's slot/Hub record. Returns null when no syncDirs are configured.
+   */
+  async syncAgentFilesToSandbox(sandboxId: string, baseline?: SyncedFilesManifest): Promise<AgentFilesSyncResult | null> {
+    const syncDirs = this.config.boat.syncDirs ?? [];
+    if (syncDirs.length === 0) return null;
+
+    const slot = this.state.listSlots().find((s) => s.sandboxId === sandboxId);
+    const sandboxManifest = slot?.syncManifest ?? this.state.getHubSandbox(sandboxId)?.syncManifest;
+    const scan = scanSyncDirs(syncDirs);
+    const diff = diffSyncDirs(scan, baseline ?? sandboxManifest ?? this.state.getBake("base")?.syncManifest);
+    if (!diff.unchanged) {
+      await this.uploadSyncDelta(sandboxId, diff.changed, diff.removed);
+    }
+
+    if (slot) {
+      this.state.updateSlot(slot.name, (s) => {
+        if (s.sandboxId === sandboxId) s.syncManifest = scan.manifest;
+      });
+    } else {
+      this.state.updateHubSandbox(sandboxId, (s) => {
+        s.syncManifest = scan.manifest;
+      });
+    }
+
+    return {
+      manifest: scan.manifest,
+      unchanged: diff.unchanged,
+      changed: diff.changed.length,
+      removed: diff.removed.length,
+      totalFiles: diff.totalFiles,
+    };
+  }
+
+  /** Uploads a syncDirs delta as one small tar bundle; deletion-only deltas need no file transfer. */
+  private async uploadSyncDelta(sandboxId: string, changed: BundleFile[], removed: string[]): Promise<void> {
+    const removeScript = buildRemoveSyncedFilesScript(removed);
+    if (changed.length === 0) {
+      if (removeScript) await this.boat.execOk(sandboxId, removeScript, 30);
+      return;
+    }
+
+    const bundle = buildProvisionBundle(changed);
+    const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-sync-"));
+    try {
+      chmodSync(localDir, 0o700);
+      const localArchive = join(localDir, "sync.tar");
+      writeFileSync(localArchive, bundle.archive, { mode: 0o600 });
+      try {
+        try {
+          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        } catch {
+          await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
+          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        }
+      } catch (err) {
+        await this.boat.exec(sandboxId, `rm -f ${bundle.remoteArchive}`, 30).catch(() => {});
+        throw err;
+      }
+    } finally {
+      rmSync(localDir, { recursive: true, force: true });
+    }
+
+    const scriptToRun = removeScript ? `${bundle.placeScript}\n${removeScript}` : bundle.placeScript;
+    await this.boat.execOk(sandboxId, scriptToRun, 60);
   }
 
   /**
@@ -1577,6 +1682,7 @@ export class LifecycleManager {
     installProviderRuntimes = false,
     beforeBoot?: Promise<unknown>,
     mcpToken: string | null = null,
+    skipSyncDirs = false,
   ): Promise<void> {
     const slot = this.state.getSlot(slotName)!;
     const parsed = await this.provisionStandaloneVm({
@@ -1593,6 +1699,7 @@ export class LifecycleManager {
       injectProviderSessions,
       installProviderRuntimes,
       ...(beforeBoot ? { beforeBoot } : {}),
+      ...(skipSyncDirs ? { skipSyncDirs } : {}),
     });
 
     this.state.updateSlot(slotName, (s) => {
@@ -1607,6 +1714,7 @@ export class LifecycleManager {
       if (parsed.authSession && Object.keys(parsed.authSession).length > 0) {
         s.authSession = parsed.authSession;
       }
+      if (parsed.syncManifest) s.syncManifest = parsed.syncManifest;
     });
   }
 

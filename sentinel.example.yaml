@@ -137,6 +137,19 @@ t3:
   # T3, or `sentinel forget-session <instanceId>`, deletes the stored copy.
   # persistProviderSessions: [antigravity, acpRegistry_devin]
 
+# Optional: canonical agent-config repository synchronized on the Sentinel host (never inside VM boot).
+# Keep a clean checkout at repoDir; sentinel fetches it every 5 min, fast-forward pulls only, rebuilds
+# dist/boat/home when the commit changes or the dist output is missing, and keeps the last good dist on
+# any fetch/pull/build failure. Point `boat.syncDirs` at that dist output below so global rules and
+# skills reach Claude Code, Codex, Devin, and Antigravity without rebaking base-t3.
+# agentConfig:
+#   enabled: true
+#   repoDir: /opt/omar-agent-config
+#   remote: origin
+#   branch: main
+#   buildCmd: bun run build
+#   checkIntervalMinutes: 5
+
 boat:
   # Optional explicit path to boat binary (auto-detects ~/.ascii/bin/boat or PATH)
   # bin: /root/.ascii/bin/boat
@@ -194,10 +207,15 @@ boat:
   #     mode: "600"
   # Optional content-hashed directories synced into base-t3 (e.g. your local agent skills).
   # If the SHA-256 hash matches the snapshot, new chat VMs upload 0 bytes; if a skill changed,
-  # only the modified/added/deleted delta is sent in the boot bundle without waiting for a rebake!
+  # only the modified/added/deleted delta is sent without waiting for a rebake. Waking VMs receive
+  # the same lightweight delta against their own persisted sync manifest.
+  # Recommended with the `agentConfig` block above: mirror the canonical compiled home directory.
+  # It carries .claude/CLAUDE.md + skills, .config/devin/AGENTS.md + skills, .codex/AGENTS.md +
+  # skills, and Antigravity's profile GEMINI.md + config/skills to all four runtimes.
   # syncDirs:
-  #   - from: ~/.claude/skills
-  #     to: ~/.claude/skills
+  #   - from: /opt/omar-agent-config/dist/boat/home
+  #     to: "~"
+  # For a Claude-only setup, use `from: ~/.claude/skills` and `to: ~/.claude/skills` instead.
 
 # Optional: Zero-trust per-sandbox upstream MCP proxy (Composio Connect / Klav / any Streamable HTTP MCP).
 # Every chat VM gets an ephemeral `t3mcp_...` token (revoked on sleep/destroy) and auto-registers these
@@ -241,7 +259,10 @@ boat:
 #   # Legacy self-hosted Tailscale transport (not needed for Klav Cloud):
 #   # tailnetUpScriptPath: /opt/t3-boat-sentinel/klav-assets/klav-tailnet-up
 #   # tailscaleOauthFile: /opt/t3-boat-sentinel/secrets/tailscale-oauth.env
-#   skillPath: /opt/t3-boat-sentinel/klav-assets/SKILL.md
+#   # Optional legacy Klav skill file. You can instead manage the Klav skill in agent-config and ship it
+#   # through `boat.syncDirs` (for example as `.claude/skills/klav/SKILL.md` in dist/boat/home), leaving
+#   # `skillPath` unset/empty so the same canonical rules reach all four agent runtimes.
+#   # skillPath: /opt/t3-boat-sentinel/klav-assets/SKILL.md
 
 # Wake behavior when T3 connects to a sleeping legacy slot ("manual" | "on-connect")
 wakePolicy: manual

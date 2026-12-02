@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AgentConfigSync } from "./agent-config-sync.ts";
 import {
   CELESTO_MISSING_KEY_MESSAGE,
   asSandboxProvider,
@@ -39,6 +40,7 @@ export interface SentinelServerHandle {
   boatOAuth?: BoatOAuthManager;
   dashboardAuth?: DashboardAuth;
   selfUpdater?: SelfUpdater;
+  agentConfigSync?: AgentConfigSync;
   stop: () => void;
 }
 
@@ -59,6 +61,7 @@ export function createSentinelServer(
     boatOAuth?: BoatOAuthManager;
     dashboardAuth?: DashboardAuth;
     selfUpdater?: SelfUpdater;
+    agentConfigSync?: AgentConfigSync;
   } = {},
 ): SentinelServerHandle {
   const boatOAuth = opts.boatOAuth ?? createBoatOAuthManagerFromConfig(config);
@@ -85,7 +88,22 @@ export function createSentinelServer(
         process.exit(0);
       },
     });
-  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter, boatOAuth, dashboardAuth, selfUpdater);
+  const agentConfigSync =
+    opts.agentConfigSync ??
+    new AgentConfigSync(config.agentConfig, { syncDirs: config.boat.syncDirs ?? [] });
+  const control = new ControlPlane(
+    config,
+    state,
+    lifecycle,
+    proxy,
+    jobs,
+    hub,
+    rateLimiter,
+    boatOAuth,
+    dashboardAuth,
+    selfUpdater,
+    agentConfigSync,
+  );
   const llmProxy = config.llmProxy ? new LlmProxy(config.llmProxy, state, rateLimiter) : null;
   const mcpProxy = config.mcpProxy ? new UpstreamMcpProxy(config.mcpProxy, state, rateLimiter) : null;
 
@@ -93,6 +111,7 @@ export function createSentinelServer(
     lifecycle.startBackgroundLoops();
     hub?.startBackgroundLoops();
     selfUpdater.start();
+    agentConfigSync.start();
   }
 
   const slotWs = proxy.wsHandlers();
@@ -175,6 +194,7 @@ export function createSentinelServer(
   });
 
   stopFn = () => {
+    agentConfigSync.stop();
     selfUpdater.stop();
     hub?.stop();
     lifecycle.stopBackgroundLoops();
@@ -193,6 +213,7 @@ export function createSentinelServer(
     boatOAuth,
     dashboardAuth,
     selfUpdater,
+    agentConfigSync,
     stop: stopFn,
   };
 }

@@ -6085,6 +6085,7 @@ export class HubServer {
         llmToken,
         mcpToken,
         klavAgentName,
+        ...(provisioned.syncManifest ? { syncManifest: provisioned.syncManifest } : {}),
         threadIds: [threadId],
         worktreePaths: [],
         phase: "running",
@@ -6339,9 +6340,12 @@ export class HubServer {
       const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
-      if (llmToken || mcpToken || resolvedAutoUpsize) {
+      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize);
+      let nextSyncManifest = sb.syncManifest;
+      if (needsVmProvision) {
         step = "provision-vm";
-        // Re-inject fresh ephemeral tokens and refresh watchdog.json (autoUpsize is omitted at target size)
+        // Re-inject fresh ephemeral tokens and refresh watchdog.json (autoUpsize is omitted at target size).
+        // syncDirs are deliberately omitted here and refreshed below as a non-fatal wake step.
         await this.lifecycle.provisionStandaloneVm({
           sandboxId,
           watchdogSlotKey: `hub:${sandboxId}`,
@@ -6354,8 +6358,15 @@ export class HubServer {
           mcpToken,
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
+          skipSyncDirs: true,
         });
       }
+      await this.lifecycle.syncAgentFilesToSandbox(sandboxId, sb.syncManifest).catch((err) => {
+        console.warn(
+          `[sync-dirs] wake sync failed for ${sandboxId}; continuing wake with the sandbox's existing files: ${redactForLog(err)}`,
+        );
+      });
+      nextSyncManifest = this.state.getHubSandbox(sandboxId)?.syncManifest ?? nextSyncManifest;
 
       step = "expose-port";
       const endpoint = await this.boat.exposePort(sandboxId, 3773, {
@@ -6368,6 +6379,7 @@ export class HubServer {
         s.llmToken = llmToken;
         s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
+        if (nextSyncManifest) s.syncManifest = nextSyncManifest;
         s.phase = "running";
         s.lastActiveAt = now;
         s.lastHeartbeatAt = now;

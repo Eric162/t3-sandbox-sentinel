@@ -34,6 +34,8 @@ export interface SlotRecord {
   upstreamToken: string | null;
   klavAgentName: string | null;
   t3ProjectId: string | null;
+  /** Content-hash manifest of `boat.syncDirs` already present in this exact sandbox. */
+  syncManifest?: SyncedFilesManifest;
   phase: SlotPhase;
   lastError: string | null;
   createdAt: string | null;
@@ -73,6 +75,8 @@ export interface HubSandboxRecord {
   llmToken: string | null;
   mcpToken?: string | null;
   klavAgentName: string | null;
+  /** Content-hash manifest of `boat.syncDirs` already present in this exact sandbox. */
+  syncManifest?: SyncedFilesManifest;
   threadIds: string[];
   worktreePaths: string[];
   phase: "provisioning" | "running" | "sleeping" | "destroying";
@@ -308,6 +312,7 @@ export class StateStore {
         upstreamToken: prev?.upstreamToken ?? null,
         klavAgentName: prev?.klavAgentName ?? null,
         t3ProjectId: prev?.t3ProjectId ?? null,
+        ...(prev?.sandboxId && prev.syncManifest ? { syncManifest: prev.syncManifest } : {}),
         phase,
         lastError: prev?.lastError ?? null,
         createdAt: prev?.createdAt ?? null,

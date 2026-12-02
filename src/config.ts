@@ -432,6 +432,22 @@ export interface SelfUpdateConfig {
   checkIntervalMinutes?: number;
 }
 
+/** Optional host-side sync of the canonical agent-config repository whose `dist/boat/home` feeds `boat.syncDirs`. */
+export interface AgentConfigSyncConfig {
+  /** Opt-in background sync (default false; never on a VM boot path). */
+  enabled?: boolean;
+  /** Local clean checkout of the canonical agent-config repository. Required when `enabled` is true. */
+  repoDir?: string;
+  /** Git remote name (default `"origin"`). */
+  remote?: string;
+  /** Git branch to track (default `"main"`). */
+  branch?: string;
+  /** Command that atomically rebuilds `dist/boat/home` (default `"bun run build"`). */
+  buildCmd?: string;
+  /** How often to check for updates, in minutes (default `5`, minimum `5`). */
+  checkIntervalMinutes?: number;
+}
+
 export interface SentinelConfig {
   domain: string;
   controlHost: string;
@@ -517,6 +533,8 @@ export interface SentinelConfig {
   /** Optional link security hardening (Cloudflare Access JWT verification + rate limiting). */
   /** Optional automatic Sentinel self-update from git remote (defaults to enabled on clean `main` checkouts). */
   selfUpdate?: SelfUpdateConfig;
+  /** Optional host-side canonical agent-config checkout sync (disabled unless explicitly enabled). */
+  agentConfig?: AgentConfigSyncConfig;
   security?: SecurityConfig;
   /**
    * Wake behavior for sleeping slots:
@@ -827,6 +845,32 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     };
   }
 
+  let agentConfig: AgentConfigSyncConfig | undefined;
+  if (parsed.agentConfig !== undefined) {
+    if (!parsed.agentConfig || typeof parsed.agentConfig !== "object" || Array.isArray(parsed.agentConfig)) {
+      throw new Error(`Config "agentConfig" must be an object`);
+    }
+    const raw = parsed.agentConfig as Record<string, unknown>;
+    const enabled = raw.enabled === true;
+    const repoDir = raw.repoDir !== undefined && raw.repoDir !== null && String(raw.repoDir).trim() !== ""
+      ? resolve(expandLocalHome(requireString(raw.repoDir, "agentConfig.repoDir")))
+      : undefined;
+    if (enabled && !repoDir) {
+      throw new Error(`Config "agentConfig.repoDir" is required when agentConfig.enabled is true`);
+    }
+    const rawMins = raw.checkIntervalMinutes;
+    const checkIntervalMinutes =
+      rawMins !== undefined && rawMins !== null && rawMins !== "" ? Math.max(5, Number(rawMins)) : undefined;
+    agentConfig = {
+      ...(typeof raw.enabled === "boolean" ? { enabled: raw.enabled } : {}),
+      ...(repoDir ? { repoDir } : {}),
+      ...(typeof raw.remote === "string" && raw.remote.trim() ? { remote: raw.remote.trim() } : {}),
+      ...(typeof raw.branch === "string" && raw.branch.trim() ? { branch: raw.branch.trim() } : {}),
+      ...(typeof raw.buildCmd === "string" && raw.buildCmd.trim() ? { buildCmd: raw.buildCmd.trim() } : {}),
+      ...(checkIntervalMinutes !== undefined && Number.isFinite(checkIntervalMinutes) ? { checkIntervalMinutes } : {}),
+    };
+  }
+
   let security: SecurityConfig | undefined;
   if (parsed.security) {
     const cfa = parsed.security.cloudflareAccess;
@@ -928,6 +972,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     hub,
     provider,
     selfUpdate,
+    agentConfig,
     security,
     wakePolicy,
     ...(git ? { git } : {}),

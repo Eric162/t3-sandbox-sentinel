@@ -1,3 +1,4 @@
+import type { AgentConfigSync } from "./agent-config-sync.ts";
 import { extractBearer, safeEqual } from "./auth.ts";
 import type { BoatOAuthManager } from "./boat-oauth.ts";
 import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, type SentinelConfig } from "./config.ts";
@@ -39,6 +40,7 @@ export class ControlPlane {
     private readonly boatOAuth?: BoatOAuthManager,
     private readonly dashboardAuth?: DashboardAuth,
     private readonly selfUpdater?: SelfUpdater,
+    private readonly agentConfigSync?: AgentConfigSync,
   ) {
     if (config.security?.cloudflareAccess) {
       this.cfAccess = new CloudflareAccessVerifier(config.security.cloudflareAccess);
@@ -255,6 +257,7 @@ export class ControlPlane {
             ? { host: this.config.mcpProxy.host, servers: Object.keys(this.config.mcpProxy.servers).sort() }
             : null,
           selfUpdate: this.selfUpdater ? this.selfUpdater.getStatus() : null,
+          agentConfigSync: this.agentConfigSync ? this.agentConfigSync.getStatus() : null,
           ...(hubInfo ? { hub: hubInfo } : {}),
           slots,
           projects,
