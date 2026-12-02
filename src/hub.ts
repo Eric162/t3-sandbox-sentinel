@@ -1099,6 +1099,8 @@ export class HubServer {
   private readonly shellStore: HubShellStore;
   private readonly inFlightSpawns = new Map<string, Promise<HubSandboxRecord>>();
   private readonly inFlightWakes = new Map<string, Promise<HubSandboxRecord>>();
+  /** Wakes accepted but not yet resuming (waiting for capacity or an in-flight sleep): later callers join them. */
+  private readonly startingWakes = new Map<string, Promise<HubSandboxRecord>>();
   private readonly inFlightSleeps = new Map<string, Promise<void>>();
   private readonly inFlightUpsizes = new Map<string, Promise<UpsizeResult>>();
   /**
@@ -1422,7 +1424,14 @@ export class HubServer {
       this.restoreQueuedCommands();
       this.lifecycle.onParkedHubSandboxGone = (sandboxId) => this.expireParkedSandbox(sandboxId, "gone-remotely");
       this.lifecycle.onHubSandboxGone = (sandboxId) => this.forgetVanishedSandbox(sandboxId);
-      this.lifecycle.onHubSandboxStopped = (sandboxId) => this.announceStoppedRuns(sandboxId);
+      this.lifecycle.onHubSandboxStopped = (sandboxId) => {
+        // Stopped outside the Hub: no chat stays routed to the stopped VM; its wake attaches a fresh bridge
+        this.bridges.get(sandboxId)?.stop();
+        this.bridges.delete(sandboxId);
+        this.invalidateSandboxNetworking(sandboxId);
+        this.announceStoppedRuns(sandboxId);
+      };
+      this.lifecycle.isHubSandboxBusy = (sandboxId) => this.hubSandboxBusy(sandboxId);
     }
   }
 
@@ -3116,10 +3125,19 @@ export class HubServer {
             this.sendTypedFailure(ws, reqId, "orchestration.launchThread", payload, limit);
             return;
           }
-          const started = this.startPendingLaunch("launch", projectKey, { ...payload, threadId }, input);
-          // No `sequence`: the client then waits for the first message by id, which the placeholder holds
-          sendRpcExitSuccess(ws, reqId, { threadId, projection: started.pending.record.projection, resumed: false });
-          return;
+          // A resend may have started it during the capacity wait: answer with that one
+          const raced = this.pendingThreads.get(threadId);
+          if (raced) {
+            sendRpcExitSuccess(ws, reqId, { threadId, projection: raced.record.projection, resumed: false });
+            return;
+          }
+          // Bound meanwhile: the awaited launch below reuses its VM
+          if (!this.threadToSandbox.has(threadId)) {
+            const started = this.startPendingLaunch("launch", projectKey, { ...payload, threadId }, input);
+            // No `sequence`: the client then waits for the first message by id, which the placeholder holds
+            sendRpcExitSuccess(ws, reqId, { threadId, projection: started.pending.record.projection, resumed: false });
+            return;
+          }
         }
       }
 
@@ -3190,6 +3208,11 @@ export class HubServer {
           const limit = await this.ensureHubCapacityForLaunch();
           if (limit) {
             this.sendTypedFailure(ws, reqId, "orchestration.dispatchCommand", payload, limit);
+            return;
+          }
+          // A resend may have started it during the capacity wait
+          if (this.pendingThreads.has(threadId) || this.threadToSandbox.has(threadId)) {
+            sendRpcExitSuccess(ws, reqId, { sequence: this.state.ensureHub().sequence });
             return;
           }
           const started = this.startPendingLaunch("create", projectKey, { ...payload, threadId }, input);
@@ -3475,6 +3498,8 @@ export class HubServer {
       const bridge = await this.ensureBridgeOpen(sb);
       // A VM reused after a Hub restart replays the settings overlay on this connection first
       await this.settingsReplayDone(sb.sandboxId);
+      // Closed while the bridge opened: the first message is never sent
+      if (pending.cancelled) return await this.discardCancelledLaunch(sb, threadId);
       let exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown };
       if (pending.seenOnVm) {
         exit = { _tag: "Success", value: null };
@@ -3485,6 +3510,7 @@ export class HubServer {
           { ...pending.record.payload, threadId, projectId: sb.vmProjectId },
           { failLost: true },
         );
+        if (pending.cancelled) return await this.discardCancelledLaunch(sb, threadId);
         exit = await bridge.callUnary("orchestration.launchThread", payload, 120_000);
       } else {
         const payload = await this.replayStagedAttachmentsInPayload(
@@ -3493,6 +3519,7 @@ export class HubServer {
           rewriteProjectIds({ ...pending.record.payload, threadId }, sb.hubProjectId, sb.vmProjectId) as Record<string, unknown>,
           { failLost: true },
         );
+        if (pending.cancelled) return await this.discardCancelledLaunch(sb, threadId);
         exit = await bridge.callUnary("orchestration.dispatchCommand", payload, 60_000);
       }
       if (exit._tag !== "Success") throw new Error(`The chat's VM could not start it: ${formatRpcFailure(exit.cause)}`);
@@ -4746,9 +4773,17 @@ export class HubServer {
    * A parked VM whose retention ended (TTL, parked-VM cap, or Boat disk expiry): its open chats stay
    * in the sidebar with their cached history, read only and without a sandbox; the Boat sandbox is deleted.
    */
-  async expireParkedSandbox(sandboxId: string, reason: string, opts: { ttlHours?: number } = {}): Promise<void> {
+  async expireParkedSandbox(
+    sandboxId: string,
+    reason: string,
+    opts: { ttlHours?: number; duringWake?: boolean } = {},
+  ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
+    // A wake or sleep in flight settles it (a woken VM is no longer parked); the next expiry pass sees the result
+    if (!opts.duringWake && (this.inFlightWakes.has(sandboxId) || this.startingWakes.has(sandboxId) || this.inFlightSleeps.has(sandboxId))) {
+      return;
+    }
     this.destroyingSandboxes.add(sandboxId);
     try {
       const kept = new Set(this.openTopLevelThreads(sb));
@@ -4757,6 +4792,8 @@ export class HubServer {
         `[hub] parked sandbox ${sandboxId} expired (${reason}); ${kept.size} chat(s) stay read only, deleting the sandbox`,
       );
       this.lifecycle.providerSessions.forgetSandbox(sandboxId);
+      this.providerBook.forgetSandbox(sandboxId);
+      this.providerSetupRouter.forgetSandbox(sandboxId);
       this.bridges.get(sandboxId)?.stop();
       this.bridges.delete(sandboxId);
       this.media.closeSandbox(sandboxId, MEDIA_GONE_CLOSE, "This chat's Boat VM no longer exists");
@@ -4788,6 +4825,8 @@ export class HubServer {
       this.state.removeHubSandbox(sandboxId);
       this.mcp.recordThreadsDestroyed([...sb.threadIds], `parked-expired-${reason}`);
       for (const threadId of sb.threadIds) {
+        // A chat moved to another VM keeps that route
+        if (this.threadToSandbox.has(threadId) && this.threadToSandbox.get(threadId) !== sandboxId) continue;
         this.threadToSandbox.delete(threadId);
         this.heldBookkeeping.delete(threadId);
         this.forgetHeldTurns(threadId);
@@ -6167,6 +6206,10 @@ export class HubServer {
       // Klav may still be running (the upload failed first): let it settle so the agent it made is revoked
       if (klavTask) await klavTask.catch(() => {});
       if (sandboxId) {
+        // The bridge may already be attached and the chat routed here: neither outlives the record
+        this.bridges.get(sandboxId)?.stop();
+        this.bridges.delete(sandboxId);
+        if (this.threadToSandbox.get(threadId) === sandboxId) this.threadToSandbox.delete(threadId);
         this.state.removeHubSandbox(sandboxId);
         this.state.queueDelete(sandboxId, "hub-failed-spawn", klavAgentName);
         void this.lifecycle.reaperTick();
@@ -6237,21 +6280,52 @@ export class HubServer {
     return this.state.getAllProjects(this.config)[projectName]?.klav ?? null;
   }
 
+  /** A wake, sleep, upsize or destroy of this sandbox is in flight. */
+  private hubSandboxBusy(sandboxId: string): boolean {
+    return (
+      this.inFlightWakes.has(sandboxId) ||
+      this.startingWakes.has(sandboxId) ||
+      this.inFlightSleeps.has(sandboxId) ||
+      this.inFlightUpsizes.has(sandboxId) ||
+      this.destroyingSandboxes.has(sandboxId)
+    );
+  }
+
+  /**
+   * Single-flight per sandbox: the wake is registered before its first await, so simultaneous callers
+   * join one wake. A running record mid-sleep is about to stop: the wake waits for the sleep, then resumes.
+   */
   async wakeHubSandbox(sandboxId: string): Promise<HubSandboxRecord> {
-    const existing = this.inFlightWakes.get(sandboxId);
+    const existing = this.inFlightWakes.get(sandboxId) ?? this.startingWakes.get(sandboxId);
     if (existing) return existing;
+    if (this.destroyingSandboxes.has(sandboxId)) throw new Error(`Hub sandbox "${sandboxId}" is being destroyed`);
 
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) throw new Error(`Unknown hub sandbox "${sandboxId}"`);
-    if (sb.phase === "running") return sb;
-    if (sb.parkedAt && this.autoArchiveOnLimit) {
+    if (sb.phase === "running" && !this.inFlightSleeps.has(sandboxId)) return sb;
+
+    const starting = this.startWake(sandboxId).finally(() => {
+      if (this.startingWakes.get(sandboxId) === starting) this.startingWakes.delete(sandboxId);
+    });
+    this.startingWakes.set(sandboxId, starting);
+    return starting;
+  }
+
+  private async startWake(sandboxId: string): Promise<HubSandboxRecord> {
+    await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
+    let sb = this.state.getHubSandbox(sandboxId);
+    if (sb?.parkedAt && this.autoArchiveOnLimit) {
       await this.ensureHubCapacityForLaunch(sandboxId);
+      sb = this.state.getHubSandbox(sandboxId);
     }
+    if (!sb) throw new Error(`Unknown hub sandbox "${sandboxId}"`);
+    if (this.destroyingSandboxes.has(sandboxId)) throw new Error(`Hub sandbox "${sandboxId}" is being destroyed`);
+    if (sb.phase === "running" && !this.inFlightSleeps.has(sandboxId)) return sb;
     const refusal = this.wakeRefusal(sb);
     if (refusal) throw refusal;
 
     const promise = this.doWakeHubSandbox(sandboxId).finally(() => {
-      this.inFlightWakes.delete(sandboxId);
+      if (this.inFlightWakes.get(sandboxId) === promise) this.inFlightWakes.delete(sandboxId);
     });
     this.inFlightWakes.set(sandboxId, promise);
     return promise;
@@ -6313,6 +6387,7 @@ export class HubServer {
     await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) throw new Error(`Unknown hub sandbox "${sandboxId}"`);
+    if (this.destroyingSandboxes.has(sandboxId)) throw new Error(`Hub sandbox "${sandboxId}" is being destroyed`);
     if (sb.phase === "running") return sb;
 
     if (!hasCapability(this.boat, "pause") || !this.boat.resume) {
@@ -6332,14 +6407,14 @@ export class HubServer {
         // Boat dropped the parked VM early: the chat stays, read only
         const threadIds = [...sb.threadIds];
         const notice = expiredNoticeFor({ reason: "data-expired" }, this.parkedTtlMs);
-        await this.expireParkedSandbox(sandboxId, "data-expired");
+        await this.expireParkedSandbox(sandboxId, "data-expired", { duringWake: true });
         console.warn(`[hub] wake of parked sandbox ${sandboxId} failed at step resume: its disk expired; its chat is read only`);
         this.emitWake({ type: "wake-failure", sandboxId, threadIds, step, reason: notice, retryAfter: null, attempts: 1 });
         throw new HubWakeFailedError(notice);
       }
       if (res === "data_expired") {
         const threadIds = [...sb.threadIds];
-        await this.destroyHubSandbox(sandboxId, "data-expired");
+        await this.destroyHubSandbox(sandboxId, "data-expired", { duringWake: true });
         const reason = "Sandbox disk expired after 14 days stopped";
         console.warn(`[hub] wake of sandbox ${sandboxId} failed at step resume: ${reason}; sandbox destroyed`);
         this.emitWake({ type: "wake-failure", sandboxId, threadIds, step, reason, retryAfter: null, attempts: 1 });
@@ -6586,7 +6661,8 @@ export class HubServer {
       console.warn(`[hub] provider "${this.boat.name}" does not support pause; skipping idle sleep for ${sandboxId}`);
       return;
     }
-    if (this.inFlightWakes.has(sandboxId)) return;
+    if (this.inFlightWakes.has(sandboxId) || this.startingWakes.has(sandboxId)) return;
+    if (this.destroyingSandboxes.has(sandboxId)) return;
     const existing = this.inFlightSleeps.get(sandboxId);
     if (existing) return existing;
     const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason).finally(() => {
@@ -6679,15 +6755,33 @@ export class HubServer {
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
   }
 
-  /** `pull: false` skips the teardown read of provider sign-ins (a VM that cannot be reached). */
-  async destroyHubSandbox(sandboxId: string, reason: string, opts: { pull?: boolean } = {}): Promise<void> {
-    const sb = this.state.getHubSandbox(sandboxId);
-    if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
+  /**
+   * `pull: false` skips the teardown read of provider sign-ins (a VM that cannot be reached).
+   * A wake or sleep in flight finishes first (no new one starts once destroying); `duringWake` is the wake's
+   * own destroy of a VM whose disk expired.
+   */
+  async destroyHubSandbox(
+    sandboxId: string,
+    reason: string,
+    opts: { pull?: boolean; duringWake?: boolean } = {},
+  ): Promise<void> {
+    if (!this.state.getHubSandbox(sandboxId) || this.destroyingSandboxes.has(sandboxId)) return;
     this.destroyingSandboxes.add(sandboxId);
     try {
+      if (!opts.duringWake) await this.settleWakeAndSleep(sandboxId);
+      const sb = this.state.getHubSandbox(sandboxId);
+      if (!sb) return;
       await this.doDestroyHubSandbox(sb, reason, opts.pull !== false);
     } finally {
       this.destroyingSandboxes.delete(sandboxId);
+    }
+  }
+
+  private async settleWakeAndSleep(sandboxId: string): Promise<void> {
+    for (;;) {
+      const busy = this.inFlightWakes.get(sandboxId) ?? this.startingWakes.get(sandboxId) ?? this.inFlightSleeps.get(sandboxId);
+      if (!busy) return;
+      await (busy as Promise<unknown>).catch(() => {});
     }
   }
 
@@ -6745,6 +6839,8 @@ export class HubServer {
     this.state.removeHubSandbox(sandboxId);
     this.mcp.recordThreadsDestroyed(threadIds, reason);
     for (const tid of threadIds) {
+      // A chat moved to another VM keeps that route
+      if (this.threadToSandbox.has(tid) && this.threadToSandbox.get(tid) !== sandboxId) continue;
       this.threadToSandbox.delete(tid);
       this.heldBookkeeping.delete(tid);
       this.forgetHeldTurns(tid);
@@ -6899,6 +6995,11 @@ export class HubServer {
       });
       this.pushSleepingSandboxViews(sandboxId);
 
+      if (this.inFlightWakes.has(sandboxId)) {
+        // A wake that started meanwhile resumes at the size it read: recording the target now would claim a size
+        // the VM does not have
+        return { ok: false, skipped: "invalid-phase", error: `Sandbox ${sandboxId} is waking; scale it once it is up` };
+      }
       const upsizedAt = new Date().toISOString();
       console.log(`[hub] upsizing sandbox ${sandboxId} (${slept.project}) from ${previousSize} to ${targetSize} — trigger: ${opts.trigger}`);
       this.state.updateHubSandbox(sandboxId, (s) => {
@@ -7666,6 +7767,13 @@ export class HubServer {
   }
 
   private bindThreadToSandbox(threadId: string, sandboxId: string): void {
+    // A chat lives on one VM: a previous record stops listing it
+    const previous = this.threadToSandbox.get(threadId);
+    if (previous && previous !== sandboxId) {
+      this.state.updateHubSandbox(previous, (s) => {
+        s.threadIds = s.threadIds.filter((id) => id !== threadId);
+      });
+    }
     this.threadToSandbox.set(threadId, sandboxId);
     this.state.updateHubSandbox(sandboxId, (s) => {
       if (!s.threadIds.includes(threadId)) s.threadIds.push(threadId);
@@ -8248,11 +8356,22 @@ export class HubServer {
   }
 
   private anyRunningSandboxForProject(projectKey: string): HubSandboxRecord | undefined {
-    return this.state.listHubSandboxes().find((s) => s.project === projectKey && s.phase === "running");
+    return this.state
+      .listHubSandboxes()
+      .find(
+        (s) =>
+          s.project === projectKey &&
+          s.phase === "running" &&
+          !this.destroyingSandboxes.has(s.sandboxId) &&
+          !this.inFlightSleeps.has(s.sandboxId),
+      );
   }
 
   private anyRunningSandbox(): HubSandboxRecord | undefined {
-    return this.state.listHubSandboxes().find((s) => s.phase === "running");
+    // Not one being destroyed or going to sleep (its bridge is already gone)
+    return this.state
+      .listHubSandboxes()
+      .find((s) => s.phase === "running" && !this.destroyingSandboxes.has(s.sandboxId) && !this.inFlightSleeps.has(s.sandboxId));
   }
 
   /**

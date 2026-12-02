@@ -118,6 +118,8 @@ export class LifecycleManager {
   /** Temporary VM ids owned by active bakes or in-flight Hub spawns so reaperTick() never kills a booting VM. */
   private inFlightBakes = new Set<string>();
   private inFlightSpawns = new Set<string>();
+  /** Bakes waiting on boat.create: their VM may be listed before its id is known, so orphans wait. */
+  private pendingBakeCreates = 0;
   private reaperTimer: ReturnType<typeof setInterval> | null = null;
   private warnedNoSessionInject = false;
   private warnedKlavAnthropicPrecedence = false;
@@ -176,6 +178,8 @@ export class LifecycleManager {
   onHubSandboxGone?: (sandboxId: string) => Promise<void>;
   /** Called when the reaper finds a Hub sandbox stopped outside the Hub (its watchdog's backstop). */
   onHubSandboxStopped?: (sandboxId: string) => void;
+  /** True while the Hub has a wake, sleep, upsize or destroy of this sandbox in flight (the reaper leaves it). */
+  isHubSandboxBusy?: (sandboxId: string) => boolean;
 
   /** Returns true while a snapshot bake or VM spawn is actively running (used to defer automatic self-updates). */
   hasActiveWork(): string | null {
@@ -593,6 +597,8 @@ export class LifecycleManager {
         });
         const now = new Date().toISOString();
         const updated = this.state.updateSlot(slotName, (s) => {
+          // The slot may have moved to another VM (or none) meanwhile: only the resumed VM's slot runs
+          if (s.sandboxId !== sandboxId) return;
           s.upstreamUrl = endpoint.url;
           s.upstreamHeaders = endpoint.headers ?? null;
           s.klavAgentName = nextKlavAgent;
@@ -618,20 +624,25 @@ export class LifecycleManager {
   }
 
   /** Sentinel-owned stop: pauses the disposable VM without modifying any saved snapshot. */
-  async sleep(slotName: string): Promise<SlotRecord> {
+  /** `onlySandboxId`: do nothing unless the slot still holds that VM once the lock is held (a queued watchdog event). */
+  async sleep(slotName: string, onlySandboxId?: string): Promise<SlotRecord> {
     return this.withSlotLock(slotName, async () => {
       const slot = this.state.getSlot(slotName);
       if (!slot) throw new Error(`Unknown slot "${slotName}"`);
       if (!slot.sandboxId) return slot;
+      if (onlySandboxId && slot.sandboxId !== onlySandboxId) return slot;
 
       if (!hasCapability(this.boat, "pause") || !this.boat.pause) {
         console.warn(`[lifecycle] provider "${this.boat.name}" does not support pause; leaving ${slotName} running`);
         return slot;
       }
 
-      console.log(`[lifecycle] pausing ${slotName} (sandbox=${slot.sandboxId})`);
-      await this.boat.pause(slot.sandboxId);
+      const sandboxId = slot.sandboxId;
+      console.log(`[lifecycle] pausing ${slotName} (sandbox=${sandboxId})`);
+      await this.boat.pause(sandboxId);
       return this.state.updateSlot(slotName, (s) => {
+        // The slot may have moved to another VM (or none) meanwhile: only the paused VM's slot sleeps
+        if (s.sandboxId !== sandboxId) return;
         s.phase = "sleeping";
         s.sleepingSince = new Date().toISOString();
       });
@@ -643,8 +654,13 @@ export class LifecycleManager {
    * and return the slot to `empty` while preserving `environmentId` and hashed client credentials.
    * Never touches any immutable golden snapshot!
    */
-  async destroy(slotName: string, reason = "manual-reset"): Promise<SlotRecord> {
-    return this.withSlotLock(slotName, () => this.destroyUnlocked(slotName, reason));
+  /** `onlySandboxId`: do nothing unless the slot still holds that VM once the lock is held (a queued watchdog event). */
+  async destroy(slotName: string, reason = "manual-reset", onlySandboxId?: string): Promise<SlotRecord> {
+    return this.withSlotLock(slotName, async () => {
+      const slot = this.state.getSlot(slotName);
+      if (onlySandboxId && slot && slot.sandboxId !== onlySandboxId) return slot;
+      return this.destroyUnlocked(slotName, reason);
+    });
   }
 
   private async destroyUnlocked(slotName: string, reason: string): Promise<SlotRecord> {
@@ -736,11 +752,11 @@ export class LifecycleManager {
 
         if (this.config.boat.archiveAction === "stop") {
           console.log(`[watchdog-cb] all chats archived in ${payload.slot} -> pausing VM ${payload.sandboxId}`);
-          await this.sleep(payload.slot);
+          await this.sleep(payload.slot, payload.sandboxId);
           await this.sendNotify(`T3 Boat: ${slot.label}`, `Chat archived — sandbox paused${gitWarning}.`);
         } else {
           console.log(`[watchdog-cb] all chats archived in ${payload.slot} -> destroying VM ${payload.sandboxId}`);
-          await this.destroy(payload.slot, "chat-archived");
+          await this.destroy(payload.slot, "chat-archived", payload.sandboxId);
           await this.sendNotify(`T3 Boat: ${slot.label}`, `Chat archived — sandbox deleted ($0)${gitWarning}.`);
         }
         break;
@@ -748,7 +764,7 @@ export class LifecycleManager {
 
       case "idle":
         console.log(`[watchdog-cb] ${payload.slot} reported idle -> sentinel stopping VM ${payload.sandboxId}`);
-        await this.sleep(payload.slot);
+        await this.sleep(payload.slot, payload.sandboxId);
         break;
 
       case "agent-done":
@@ -846,7 +862,12 @@ export class LifecycleManager {
     let tempId: string;
     try {
       // Never raced against the signal: losing the id would leak the VM. A cancel lands right after.
-      tempId = await this.boat.create({ name: tempName, size, fromSnapshot });
+      this.pendingBakeCreates++;
+      try {
+        tempId = await this.boat.create({ name: tempName, size, fromSnapshot });
+      } finally {
+        this.pendingBakeCreates--;
+      }
     } catch (err) {
       endStep("failed");
       throw err;
@@ -1064,6 +1085,8 @@ export class LifecycleManager {
     let liveList;
     // A Hub VM recorded after this moment may be missing from the list below without being gone
     const listedAt = Date.now();
+    // Slots as they were when listed: one that changed since may be missing from (or stale in) the list
+    const slotsAtList = new Map(this.state.listSlots().map((s) => [s.name, { phase: s.phase, sandboxId: s.sandboxId }]));
     try {
       liveList = await this.boat.list();
     } catch (err) {
@@ -1109,7 +1132,16 @@ export class LifecycleManager {
           }
           this.state.removeHubSandbox(hubSb.sandboxId);
         }
-      } else if (remote && remote.state === "stopped" && hubSb.phase === "running") {
+      } else if (
+        remote &&
+        remote.state === "stopped" &&
+        hubSb.phase === "running" &&
+        // A wake, sleep, upsize or destroy in flight settles the record itself
+        !this.isHubSandboxBusy?.(hubSb.sandboxId) &&
+        // Woken (or active) since the list: the list's "stopped" predates it
+        !(Date.parse(hubSb.lastActiveAt ?? "") >= listedAt)
+      ) {
+        const seenActiveAt = hubSb.lastActiveAt;
         // Stopped outside the Hub (watchdog backstop): end its Klav proxy sandbox too; the wake mints a new one
         // On failure the name stays, so the wake's revoke of a previous sandbox retries it
         const endKlav =
@@ -1120,17 +1152,22 @@ export class LifecycleManager {
             () => true,
             () => false,
           ));
+        // Checked again after the Klav await: a wake may have started or finished meanwhile
+        if (this.isHubSandboxBusy?.(hubSb.sandboxId)) continue;
+        let flipped = false;
         this.state.updateHubSandbox(hubSb.sandboxId, (s) => {
+          if (s.phase !== "running" || s.lastActiveAt !== seenActiveAt) return;
+          flipped = true;
           s.phase = "sleeping";
           s.llmToken = null;
-      s.mcpToken = null;
+          s.mcpToken = null;
           // Stopped by its own watchdog (idle backstop), not parked by the Hub
           s.parkedAt = null;
           if (endKlav) s.klavAgentName = null;
           s.sleepingSince = remote.stoppedAt ?? new Date().toISOString();
           s.sleepReason = "Stopped externally in Boat (or by watchdog backstop)";
         });
-        this.onHubSandboxStopped?.(hubSb.sandboxId);
+        if (flipped) this.onHubSandboxStopped?.(hubSb.sandboxId);
       }
     }
     const maxSleepMs = this.config.boat.maxSleepingHours > 0 ? this.config.boat.maxSleepingHours * 3600_000 : 0;
@@ -1140,12 +1177,24 @@ export class LifecycleManager {
       activeIds.add(slot.sandboxId);
 
       const remote = liveById.get(slot.sandboxId);
+      const atList = slotsAtList.get(slot.name);
+      // A spawn, wake, sleep or destroy since the list (or still running) settles the slot itself; the next tick sees it
+      const settled =
+        atList?.phase === slot.phase &&
+        atList.sandboxId === slot.sandboxId &&
+        !this.locks.has(slot.name) &&
+        !this.reservedSlots.has(slot.name);
+      // Records are live objects: compare against the values seen now, after any await below
+      const seen = { phase: slot.phase, sandboxId: slot.sandboxId };
+      const unchanged = (s: SlotRecord) => s.sandboxId === seen.sandboxId && s.phase === seen.phase;
+      if (!settled) continue;
       if (!remote && slot.phase !== "provisioning") {
         console.warn(`[reaper] slot ${slot.name} sandbox ${slot.sandboxId} disappeared remotely -> resetting to empty`);
         if (slot.klavAgentName && this.klav) {
           await this.klav.revokeForSandbox(slot.klavAgentName).catch(() => {});
         }
         this.state.updateSlot(slot.name, (s) => {
+          if (!unchanged(s)) return;
           s.sandboxId = null;
           s.watchdogSecret = null;
           s.klavAgentName = null;
@@ -1163,12 +1212,14 @@ export class LifecycleManager {
 
       if (remote && remote.state === "stopped" && slot.phase === "running") {
         this.state.updateSlot(slot.name, (s) => {
+          if (!unchanged(s)) return;
           s.phase = "sleeping";
           s.sleepingSince = remote.stoppedAt ?? new Date().toISOString();
         });
       } else if (remote && remote.state === "running" && slot.phase === "sleeping") {
         // Reconcile the reverse direction: if VM is still running despite local "sleeping" state, fix phase!
         this.state.updateSlot(slot.name, (s) => {
+          if (!unchanged(s)) return;
           s.phase = "running";
           s.sleepingSince = null;
         });
@@ -1188,7 +1239,7 @@ export class LifecycleManager {
       if (!sb.name?.startsWith(this.config.boat.sandboxPrefix)) continue;
       if (activeIds.has(sb.id) || this.inFlightBakes.has(sb.id) || this.inFlightSpawns.has(sb.id)) continue;
       if (this.state.listPendingDeletes().some((d) => d.sandboxId === sb.id)) continue;
-      if (this.locks.size > 0 || this.reservedSlots.size > 0 || this.inFlightSpawns.size > 0) continue;
+      if (this.locks.size > 0 || this.reservedSlots.size > 0 || this.inFlightSpawns.size > 0 || this.pendingBakeCreates > 0) continue;
       console.warn(`[reaper] found orphan sentinel sandbox ${sb.id} (${sb.name}) -> queueing delete`);
       this.state.queueDelete(sb.id, "orphan");
       await this.boat.delete(sb.id).catch((e) => console.warn("[reaper] orphan delete failed:", e));
