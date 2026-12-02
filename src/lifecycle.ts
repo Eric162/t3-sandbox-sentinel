@@ -21,7 +21,22 @@ import {
 } from "./provision-bundle.ts";
 import { buildVmMcpServersManifest } from "./mcp-proxy.ts";
 import { buildRepoSyncScript, describeRepoSync, parseRepoSyncOutput, type RepoSyncResult } from "./repo-sync.ts";
-import { buildRemoveSyncedFilesScript, diffSyncDirs, scanSyncDirs, type SyncedFilesManifest } from "./sync-dirs.ts";
+import {
+  buildRemoveSyncCacheFilesScript,
+  buildRemoveSyncedFilesScript,
+  buildSyncCacheFiles,
+  buildSyncCacheMaterializeCommand,
+  buildValidateSyncCacheScript,
+  diffSyncDirs,
+  parseSyncCacheValidation,
+  scanSyncDirs,
+  SYNC_CACHE_DIR,
+  type LocalSyncEntry,
+  type LocalSyncSnapshot,
+  type SyncCacheValidation,
+  type SyncDiff,
+  type SyncedFilesManifest,
+} from "./sync-dirs.ts";
 import type { SlotRecord, StateStore } from "./state.ts";
 import { T3ReleaseResolver } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
@@ -192,6 +207,41 @@ export class LifecycleManager {
     this.providerSessions.stop();
   }
 
+  /**
+   * Best-effort early restore used immediately after create/resume, before Klav or Sentinel writes runtime
+   * agent settings. A missing/failed cache is not fatal here: provisioning validates it and uploads a full copy.
+   */
+  async materializeSyncCacheInSandbox(sandboxId: string): Promise<boolean> {
+    if ((this.config.boat.syncDirs?.length ?? 0) === 0) return false;
+    const res = await this.boat.exec(sandboxId, buildSyncCacheMaterializeCommand(), 30).catch(() => null);
+    return res?.exitCode === 0;
+  }
+
+  /** Runs the snapshot cache restorer only when its root hash matches the manifest the VM is expected to carry. */
+  private async validateAndMaterializeSyncCache(sandboxId: string, expectedRootHash: string): Promise<SyncCacheValidation> {
+    const res = await this.boat.exec(sandboxId, buildValidateSyncCacheScript(expectedRootHash), 30).catch(() => null);
+    if (!res || res.exitCode !== 0) return "failed";
+    return parseSyncCacheValidation(res.stdout);
+  }
+
+  private static changedSyncEntries(scan: LocalSyncSnapshot, changed: BundleFile[]): LocalSyncEntry[] {
+    const entries: LocalSyncEntry[] = [];
+    for (const file of changed) {
+      const entry = scan.entries.get(file.dest);
+      if (entry) entries.push(entry);
+    }
+    return entries;
+  }
+
+  private static fullSyncDiff(scan: LocalSyncSnapshot, removed: string[]) {
+    return {
+      unchanged: false,
+      changed: Array.from(scan.entries.values()).map((entry) => ({ source: entry.localPath, dest: entry.remotePath, mode: entry.mode })),
+      removed,
+      totalFiles: scan.entries.size,
+    };
+  }
+
   private withSlotLock<T>(slotName: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(slotName) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
@@ -309,6 +359,7 @@ export class LifecycleManager {
             `[lifecycle] spawning ${slotName} via ${this.boat.name} (snapshot=${snapshotToUse ?? "base-image"}, size=${size})`,
           );
           sandboxId = await this.boat.create({ name: sandboxName, size, fromSnapshot: snapshotToUse });
+          await this.materializeSyncCacheInSandbox(sandboxId);
 
           if (effectiveProject.klav && this.klav) {
             // Runs alongside the file upload; provisioning waits for it before T3 starts
@@ -491,6 +542,15 @@ export class LifecycleManager {
         }
 
         const project = current.project ? this.state.getAllProjects(this.config)[current.project] : undefined;
+        const syncBaseline = current.syncManifest;
+        await this.materializeSyncCacheInSandbox(sandboxId);
+        await this.syncAgentFilesToSandbox(sandboxId, syncBaseline).catch((err) => {
+          console.warn(
+            `[sync-dirs] wake sync failed for ${sandboxId}; continuing wake with the sandbox's existing files:`,
+            err instanceof Error ? err.message : err,
+          );
+        });
+
         let nextKlavAgent = current.klavAgentName;
         if (this.config.klav?.mode === "proxy" && project?.klav && this.klav) {
           if (current.klavAgentName) {
@@ -500,7 +560,6 @@ export class LifecycleManager {
           nextKlavAgent = prov.agentName;
         }
 
-        const syncBaseline = current.syncManifest;
         if (this.config.t3.autoUpdateOnWake || !current.upstreamToken) {
           const wdSecret = current.watchdogSecret ?? randomToken(32);
           await this.provisionRunningVm(
@@ -517,12 +576,6 @@ export class LifecycleManager {
             true,
           );
         }
-        await this.syncAgentFilesToSandbox(sandboxId, syncBaseline).catch((err) => {
-          console.warn(
-            `[sync-dirs] wake sync failed for ${sandboxId}; continuing wake with the sandbox's existing files:`,
-            err instanceof Error ? err.message : err,
-          );
-        });
 
         const endpoint = await this.boat.exposePort(sandboxId, 3773, {
           visibility: this.config.boat.hostVisibility,
@@ -837,37 +890,36 @@ export class LifecycleManager {
         await execOk(klavInstalls.join(" && "), 60);
       }
 
-      // Bake content-hashed syncDirs (e.g. skills) into base-t3 so new VMs upload 0 bytes when unchanged
+      // Bake content-hashed syncDirs into the snapshot-safe ~/.t3-sentinel cache, then materialize them
+      // into the agent config locations Boat may strip out of the snapshot itself.
       let bakedSyncManifest: SyncedFilesManifest | undefined;
       if (isBase && (this.config.boat.syncDirs?.length ?? 0) > 0) {
         const scanned = scanSyncDirs(this.config.boat.syncDirs!);
         const prevManifest = this.state.getBake("base")?.syncManifest;
-        const syncDiff =
-          fromSnapshot === this.config.boat.baseSnapshot
-            ? diffSyncDirs(scanned, prevManifest)
-            : { unchanged: scanned.entries.size === 0, changed: Array.from(scanned.entries.values()).map((e) => ({ source: e.localPath, dest: e.remotePath, mode: e.mode })), removed: [], totalFiles: scanned.entries.size };
-        if (!syncDiff.unchanged) {
-          if (syncDiff.changed.length > 0) {
-            const syncBundle = buildProvisionBundle(syncDiff.changed);
-            const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-syncbake-"));
-            try {
-              chmodSync(localDir, 0o700);
-              const localArchive = join(localDir, "sync.tar");
-              writeFileSync(localArchive, syncBundle.archive, { mode: 0o600 });
-              await upload(localArchive, syncBundle.remoteArchive);
-            } finally {
-              rmSync(localDir, { recursive: true, force: true });
-            }
-            await execOk(syncBundle.placeScript, 120);
+        const syncDiff = diffSyncDirs(scanned, prevManifest);
+        const cacheState = await this.validateAndMaterializeSyncCache(tempId, scanned.manifest.rootHash);
+        if (cacheState !== "ok") {
+          const cacheBundle = buildProvisionBundle(buildSyncCacheFiles(scanned));
+          const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-syncbake-"));
+          try {
+            chmodSync(localDir, 0o700);
+            const localArchive = join(localDir, "sync-cache.tar");
+            writeFileSync(localArchive, cacheBundle.archive, { mode: 0o600 });
+            await upload(localArchive, cacheBundle.remoteArchive);
+          } finally {
+            rmSync(localDir, { recursive: true, force: true });
           }
-          if (syncDiff.removed.length > 0) {
-            await execOk(buildRemoveSyncedFilesScript(syncDiff.removed), 30);
-          }
+          await execOk(`rm -rf ${SYNC_CACHE_DIR} || exit 1\n${cacheBundle.placeScript}`, 120);
+          await execOk(buildSyncCacheMaterializeCommand(), 30);
           console.log(
-            `[bake] synced ${syncDiff.changed.length} changed, ${syncDiff.removed.length} removed file(s) from syncDirs into base (hash=${scanned.manifest.rootHash.slice(0, 12)})`,
+            `[bake] refreshed sync cache with ${scanned.entries.size} file(s) and materialized syncDirs into base (hash=${scanned.manifest.rootHash.slice(0, 12)})`,
           );
         } else if (scanned.entries.size > 0) {
-          console.log(`[bake] syncDirs unchanged (${scanned.entries.size} files, hash=${scanned.manifest.rootHash.slice(0, 12)})`);
+          console.log(`[bake] sync cache unchanged (${scanned.entries.size} files, hash=${scanned.manifest.rootHash.slice(0, 12)})`);
+        }
+        if (syncDiff.removed.length > 0) {
+          await execOk(buildRemoveSyncedFilesScript(syncDiff.removed), 30);
+          console.log(`[bake] removed ${syncDiff.removed.length} deleted syncDirs file(s) from base`);
         }
         bakedSyncManifest = scanned.manifest;
       }
@@ -1269,13 +1321,27 @@ export class LifecycleManager {
         : null;
     const syncDirs = this.config.boat.syncDirs ?? [];
     const syncScan = !opts.skipSyncDirs && syncDirs.length > 0 ? scanSyncDirs(syncDirs) : null;
-    const syncDiff = syncScan ? diffSyncDirs(syncScan, this.state.getBake("base")?.syncManifest) : null;
-    if (syncDiff) {
+    let syncDiff: SyncDiff | null = null;
+    let syncCacheFiles: BundleFile[] = [];
+    let resetSyncCache = false;
+    if (syncScan) {
+      const bakedManifest = this.state.getBake("base")?.syncManifest;
+      const bakedDiff = diffSyncDirs(syncScan, bakedManifest);
+      const cacheState = bakedManifest?.rootHash ? await this.validateAndMaterializeSyncCache(sandboxId, bakedManifest.rootHash) : "missing";
+      if (cacheState !== "ok" && (syncScan.entries.size > 0 || bakedDiff.removed.length > 0)) {
+        syncDiff = LifecycleManager.fullSyncDiff(syncScan, bakedDiff.removed);
+        resetSyncCache = true;
+      } else {
+        syncDiff = bakedDiff;
+      }
+      if (!syncDiff.unchanged) {
+        syncCacheFiles = buildSyncCacheFiles(syncScan, LifecycleManager.changedSyncEntries(syncScan, syncDiff.changed));
+      }
       if (syncDiff.unchanged && syncDiff.totalFiles > 0) {
         console.log(`[sync-dirs] ${sandboxId}: unchanged (${syncDiff.totalFiles} files in snapshot; 0 bytes uploaded)`);
       } else if (!syncDiff.unchanged) {
         console.log(
-          `[sync-dirs] ${sandboxId}: delta +${syncDiff.changed.length} changed, -${syncDiff.removed.length} removed (of ${syncDiff.totalFiles} files)`,
+          `[sync-dirs] ${sandboxId}: ${resetSyncCache ? "snapshot cache missing/stale; full refresh" : "delta"} +${syncDiff.changed.length} changed, -${syncDiff.removed.length} removed (of ${syncDiff.totalFiles} files)`,
         );
       }
     }
@@ -1297,6 +1363,8 @@ export class LifecycleManager {
         mcpServersManifest,
         extraFiles: syncDiff?.changed ?? [],
         removedFiles: syncDiff?.removed ?? [],
+        syncCacheFiles,
+        resetSyncCache,
         envFile,
         deferEnv: runsRepoSync,
       });
@@ -1314,6 +1382,8 @@ export class LifecycleManager {
         mcpServersManifest,
         extraFiles: syncDiff?.changed ?? [],
         removedFiles: syncDiff?.removed ?? [],
+        syncCacheFiles,
+        resetSyncCache,
       });
       if (envFile) {
         placeEnvAfterSync = async () => {
@@ -1425,9 +1495,17 @@ export class LifecycleManager {
     const slot = this.state.listSlots().find((s) => s.sandboxId === sandboxId);
     const sandboxManifest = slot?.syncManifest ?? this.state.getHubSandbox(sandboxId)?.syncManifest;
     const scan = scanSyncDirs(syncDirs);
-    const diff = diffSyncDirs(scan, baseline ?? sandboxManifest ?? this.state.getBake("base")?.syncManifest);
+    const baselineManifest = baseline ?? sandboxManifest ?? this.state.getBake("base")?.syncManifest;
+    const baselineDiff = diffSyncDirs(scan, baselineManifest);
+    const cacheState = baselineManifest?.rootHash ? await this.validateAndMaterializeSyncCache(sandboxId, baselineManifest.rootHash) : "missing";
+    let diff = baselineDiff;
+    let resetSyncCache = false;
+    if (cacheState !== "ok" && (scan.entries.size > 0 || baselineDiff.removed.length > 0)) {
+      diff = LifecycleManager.fullSyncDiff(scan, baselineDiff.removed);
+      resetSyncCache = true;
+    }
     if (!diff.unchanged) {
-      await this.uploadSyncDelta(sandboxId, diff.changed, diff.removed);
+      await this.uploadSyncDelta(sandboxId, scan, diff.changed, diff.removed, resetSyncCache);
     }
 
     if (slot) {
@@ -1449,15 +1527,16 @@ export class LifecycleManager {
     };
   }
 
-  /** Uploads a syncDirs delta as one small tar bundle; deletion-only deltas need no file transfer. */
-  private async uploadSyncDelta(sandboxId: string, changed: BundleFile[], removed: string[]): Promise<void> {
-    const removeScript = buildRemoveSyncedFilesScript(removed);
-    if (changed.length === 0) {
-      if (removeScript) await this.boat.execOk(sandboxId, removeScript, 30);
-      return;
-    }
-
-    const bundle = buildProvisionBundle(changed);
+  /** Uploads a syncDirs delta as one small tar bundle and keeps the snapshot-safe cache in the same state. */
+  private async uploadSyncDelta(
+    sandboxId: string,
+    scan: LocalSyncSnapshot,
+    changed: BundleFile[],
+    removed: string[],
+    resetSyncCache = false,
+  ): Promise<void> {
+    const cacheFiles = buildSyncCacheFiles(scan, LifecycleManager.changedSyncEntries(scan, changed));
+    const bundle = buildProvisionBundle([...changed, ...cacheFiles]);
     const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-sync-"));
     try {
       chmodSync(localDir, 0o700);
@@ -1478,7 +1557,12 @@ export class LifecycleManager {
       rmSync(localDir, { recursive: true, force: true });
     }
 
-    const scriptToRun = removeScript ? `${bundle.placeScript}\n${removeScript}` : bundle.placeScript;
+    const removeScripts = [buildRemoveSyncedFilesScript(removed), buildRemoveSyncCacheFilesScript(removed)].filter(Boolean);
+    const scriptToRun = [
+      ...(resetSyncCache ? [`rm -rf ${SYNC_CACHE_DIR} || exit 1`] : []),
+      bundle.placeScript,
+      ...removeScripts,
+    ].join("\n");
     await this.boat.execOk(sandboxId, scriptToRun, 60);
   }
 
@@ -1498,6 +1582,8 @@ export class LifecycleManager {
       mcpServersManifest: string | null;
       extraFiles: BundleFile[];
       removedFiles: string[];
+      syncCacheFiles: BundleFile[];
+      resetSyncCache: boolean;
       envFile: { from: string; to: string } | null;
       /** Hold the `.env` in VM staging until `placeDeferredScript` (it must land after the repo sync). */
       deferEnv: boolean;
@@ -1507,6 +1593,8 @@ export class LifecycleManager {
     const files: BundleFile[] = [
       { source: PROVISION_SCRIPT, dest: "~/.t3-sentinel/provision-base.sh" },
       { source: WATCHDOG_SCRIPT, dest: "~/.t3-sentinel/watchdog.mjs" },
+      ...input.extraFiles,
+      ...input.syncCacheFiles,
     ];
 
     // Read stored sign-ins up front: one unreadable file drops them all (no partial session), boot signed out
@@ -1536,7 +1624,6 @@ export class LifecycleManager {
       const mode = file.mode ?? "600";
       files.push({ source: file.from, dest: file.to, mode, forceMode: mode });
     }
-    files.push(...input.extraFiles);
     const deferredFiles: BundleFile[] = [];
     if (input.envFile) {
       (input.deferEnv ? deferredFiles : files).push({ source: input.envFile.from, dest: input.envFile.to });
@@ -1570,8 +1657,12 @@ export class LifecycleManager {
       rmSync(localDir, { recursive: true, force: true });
     }
 
-    const removeScript = buildRemoveSyncedFilesScript(input.removedFiles);
-    const scriptToRun = removeScript ? `${bundle.placeScript}\n${removeScript}` : bundle.placeScript;
+    const removeScripts = [buildRemoveSyncedFilesScript(input.removedFiles), buildRemoveSyncCacheFilesScript(input.removedFiles)].filter(Boolean);
+    const scriptToRun = [
+      ...(input.resetSyncCache ? [`rm -rf ${SYNC_CACHE_DIR} || exit 1`] : []),
+      bundle.placeScript,
+      ...removeScripts,
+    ].join("\n");
     const out = await this.boat.execOk(sandboxId, scriptToRun, 120);
     const injected = new Set(credFiles.length > 0 ? input.staged.map((c) => c.instanceId) : []);
     if (parseFailedGroups(out).includes(SESSIONS_GROUP)) {
@@ -1591,14 +1682,37 @@ export class LifecycleManager {
       mcpServersManifest: string | null;
       extraFiles: BundleFile[];
       removedFiles: string[];
+      syncCacheFiles: BundleFile[];
+      resetSyncCache: boolean;
     },
   ): Promise<Set<string>> {
     await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
+    if (input.resetSyncCache) {
+      await this.boat.execOk(sandboxId, `rm -rf ${SYNC_CACHE_DIR}`, 30);
+    }
     await this.boat.upload(sandboxId, PROVISION_SCRIPT, "~/.t3-sentinel/provision-base.sh");
     await this.boat.upload(sandboxId, WATCHDOG_SCRIPT, "~/.t3-sentinel/watchdog.mjs");
 
     const tmpDir = mkdtempSync(join(tmpdir(), "t3-sentinel-boot-"));
     try {
+      const syncFiles = [...input.extraFiles, ...input.syncCacheFiles];
+      for (let i = 0; i < syncFiles.length; i++) {
+        const file = syncFiles[i]!;
+        let localPath: string;
+        if (typeof file.source === "string") {
+          if (!existsSync(file.source)) continue;
+          localPath = file.source;
+        } else {
+          localPath = join(tmpDir, `sync-${i}`);
+          writeFileSync(localPath, file.source, { mode: 0o600 });
+        }
+        const remoteDir = file.dest.includes("/") ? file.dest.slice(0, file.dest.lastIndexOf("/")) : ".";
+        await this.boat.execOk(sandboxId, `mkdir -p ${remoteDir}`, 30);
+        await this.boat.upload(sandboxId, localPath, file.dest);
+        const mode = file.forceMode ?? file.mode;
+        if (mode) await this.boat.execOk(sandboxId, `chmod ${mode} ${file.dest}`, 30);
+      }
+
       const bootSecretsPath = join(tmpDir, "boot-secrets.json");
       writeFileSync(bootSecretsPath, input.bootSecrets, { mode: 0o600 });
       await this.boat.upload(sandboxId, bootSecretsPath, "~/.t3-sentinel/boot-secrets.json");
@@ -1631,15 +1745,12 @@ export class LifecycleManager {
       await this.boat.upload(sandboxId, file.from, file.to);
       await this.boat.execOk(sandboxId, `chmod ${file.mode ?? "600"} ${file.to}`, 30);
     }
-    for (const file of input.extraFiles) {
-      if (typeof file.source !== "string" || !existsSync(file.source)) continue;
-      const remoteDir = file.dest.includes("/") ? file.dest.slice(0, file.dest.lastIndexOf("/")) : ".";
-      await this.boat.execOk(sandboxId, `mkdir -p ${remoteDir}`, 30);
-      await this.boat.upload(sandboxId, file.source, file.dest);
-      if (file.mode) await this.boat.execOk(sandboxId, `chmod ${file.mode} ${file.dest}`, 30);
-    }
     if (input.removedFiles.length > 0) {
-      await this.boat.execOk(sandboxId, buildRemoveSyncedFilesScript(input.removedFiles), 30);
+      await this.boat.execOk(
+        sandboxId,
+        [buildRemoveSyncedFilesScript(input.removedFiles), buildRemoveSyncCacheFilesScript(input.removedFiles)].filter(Boolean).join("\n"),
+        30,
+      );
     }
     // Stored sign-ins are never staged here: these providers have no `download`
     return new Set<string>();

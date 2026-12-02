@@ -5986,6 +5986,7 @@ export class HubServer {
       }
       this.lifecycle.trackInFlightSandbox(sandboxId);
       lap("create");
+      await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
 
       if (effectiveProject.klav && this.klav) {
         emitStage("checkout", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`, 40);
@@ -6308,6 +6309,14 @@ export class HubServer {
       }
       resumed = true;
 
+      await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
+      await this.lifecycle.syncAgentFilesToSandbox(sandboxId, sb.syncManifest).catch((err) => {
+        console.warn(
+          `[sync-dirs] wake sync failed for ${sandboxId}; continuing wake with the sandbox's existing files: ${redactForLog(err)}`,
+        );
+      });
+      let nextSyncManifest = this.state.getHubSandbox(sandboxId)?.syncManifest ?? sb.syncManifest;
+
       const project = this.state.getAllProjects(this.config)[sb.project];
       const klavProject = this.klavProxyProject(sb.project);
       let nextKlavAgent = sb.klavAgentName;
@@ -6341,11 +6350,9 @@ export class HubServer {
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
       const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize);
-      let nextSyncManifest = sb.syncManifest;
       if (needsVmProvision) {
         step = "provision-vm";
-        // Re-inject fresh ephemeral tokens and refresh watchdog.json (autoUpsize is omitted at target size).
-        // syncDirs are deliberately omitted here and refreshed below as a non-fatal wake step.
+        // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
         await this.lifecycle.provisionStandaloneVm({
           sandboxId,
           watchdogSlotKey: `hub:${sandboxId}`,
@@ -6361,12 +6368,6 @@ export class HubServer {
           skipSyncDirs: true,
         });
       }
-      await this.lifecycle.syncAgentFilesToSandbox(sandboxId, sb.syncManifest).catch((err) => {
-        console.warn(
-          `[sync-dirs] wake sync failed for ${sandboxId}; continuing wake with the sandbox's existing files: ${redactForLog(err)}`,
-        );
-      });
-      nextSyncManifest = this.state.getHubSandbox(sandboxId)?.syncManifest ?? nextSyncManifest;
 
       step = "expose-port";
       const endpoint = await this.boat.exposePort(sandboxId, 3773, {

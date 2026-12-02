@@ -137,13 +137,15 @@ export function parseFailedGroups(stdout: string): string[] {
  * Parent directories are created with the VM's default umask, as `mkdir -p` did before. Every step
  * returns on failure itself: `set -e` does not apply inside the `if ! …` of an optional group.
  */
-const PLACE_FN = [
+export const T3S_PLACE_FN = [
   "t3s_place() {",
   '  mkdir -p "$(dirname "$2")" || return 1',
   '  if [ -e "$2" ]; then cat "$1" > "$2" || return 1; else { cp "$1" "$2" && chmod "$3" "$2"; } || return 1; fi',
   '  if [ -n "${4:-}" ]; then chmod "$4" "$2" || return 1; fi',
   "}",
 ].join("\n");
+
+const PLACE_FN = T3S_PLACE_FN;
 
 function placeLine(p: { name: string; file: BundleFile; mode: string }): string {
   return `t3s_place "$t3s_x/${p.name}" ${remotePath(p.file.dest)} ${p.mode} ${p.file.forceMode ?? "''"}`;

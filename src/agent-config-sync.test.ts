@@ -291,10 +291,6 @@ class FakeProvider implements SandboxProvider {
 
   async exec(_id: string, script: string): Promise<ExecResult> {
     this.execScripts.push(script);
-    if (script.includes("t3s_place()")) {
-      const proc = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: this.vmHome } });
-      return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
-    }
     if (script.includes("bash ~/.t3-sentinel/provision-base.sh")) {
       return {
         exitCode: 0,
@@ -302,7 +298,8 @@ class FakeProvider implements SandboxProvider {
         stderr: "",
       };
     }
-    return { exitCode: 0, stdout: "", stderr: "" };
+    const proc = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: this.vmHome } });
+    return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
   }
 
   async execOk(id: string, script: string): Promise<string> {

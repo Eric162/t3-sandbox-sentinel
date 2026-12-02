@@ -155,12 +155,16 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     const home = fakeHome();
     const userdataDir = join(home, ".t3", "userdata");
     const cachesDir = join(home, ".t3", "caches");
+    const syncCacheDir = join(home, ".t3-sentinel", "sync-cache");
     mkdirSync(userdataDir, { recursive: true });
     mkdirSync(cachesDir, { recursive: true });
+    mkdirSync(join(syncCacheDir, "files"), { recursive: true });
     writeFileSync(join(userdataDir, "statev2.sqlite"), "stale-db");
     writeFileSync(join(userdataDir, "settings.json"), "{}");
     writeFileSync(join(cachesDir, "acp-auth-devin.json"), "secret");
     writeFileSync(join(cachesDir, "antigravity.json"), JSON.stringify({ installed: true }));
+    writeFileSync(join(syncCacheDir, "root-hash"), "sync-cache-hash\n");
+    writeFileSync(join(syncCacheDir, "materialize.sh"), "#!/bin/sh\nexit 0\n");
 
     // Run the full script in supervisor mode: if BAKE_FAST were bypassed, `t3 service install` or `wait_for_t3` would fail
     const proc = Bun.spawnSync(["bash", join(import.meta.dir, "..", "scripts", "provision-base.sh")], {
@@ -180,6 +184,8 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     expect(Bun.file(join(userdataDir, "statev2.sqlite")).size).toBe(0);
     expect(Bun.file(join(cachesDir, "acp-auth-devin.json")).size).toBe(0);
     expect(readFileSync(join(cachesDir, "antigravity.json"), "utf8")).toContain('"installed":true');
+    expect(readFileSync(join(syncCacheDir, "root-hash"), "utf8")).toBe("sync-cache-hash\n");
+    expect(existsSync(join(syncCacheDir, "materialize.sh"))).toBe(true);
   });
 });
 
