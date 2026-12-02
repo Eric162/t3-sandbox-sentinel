@@ -322,6 +322,15 @@ restart_t3=0
 t3_binary_changed=0
 installed_ver="$("$t3" --version 2>/dev/null || true)"
 
+# With T3_NO_DOWNGRADE=1 (a woken VM moved to the version fresh chats get), true when the installed
+# T3 is already newer than T3_VERSION, so it is kept instead of reinstalled older
+t3_keep_newer() {
+  [ "${T3_NO_DOWNGRADE:-0}" = "1" ] || return 1
+  local have="${installed_ver#t3 v}"
+  [ -n "$have" ] && [ "$have" != "$installed_ver" ] || return 1
+  [ "$(printf '%s\n%s\n' "$have" "$T3_VERSION" | sort -V | tail -n 1)" = "$have" ] && [ "$have" != "$T3_VERSION" ]
+}
+
 # Runs the T3 installer with the given env assignments; on failure shows the end of its log
 install_t3() {
   if ! curl -fsSL https://t3.codes/install.sh | env "$@" sh >"$sentinel_dir/install.log" 2>&1; then
@@ -363,7 +372,7 @@ elif [ "$T3_VERSION" = "latest" ]; then
       t3_binary_changed=1
     fi
   fi
-elif [ "$installed_ver" != "t3 v$T3_VERSION" ]; then
+elif [ "$installed_ver" != "t3 v$T3_VERSION" ] && ! t3_keep_newer; then
   install_t3 T3CODE_VERSION="$T3_VERSION"
   restart_t3=1
   t3_binary_changed=1

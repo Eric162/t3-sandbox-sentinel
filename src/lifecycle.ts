@@ -157,6 +157,14 @@ export class LifecycleManager {
     return this.t3Releases.resolve(version, this.config.t3.channel);
   }
 
+  /**
+   * The exact newest T3 release on the configured channel (cached by the resolver), or `latest`
+   * when the lookup fails. Used to move a woken VM to what fresh chats run.
+   */
+  async resolveLatestT3Version(): Promise<string> {
+    return this.t3Releases.resolve("latest", this.config.t3.channel);
+  }
+
   getProvider(): SandboxProvider {
     return this.boat;
   }
@@ -1458,6 +1466,9 @@ export class LifecycleManager {
     if (supportsSnapshots && resolvedT3Version === "latest" && !this.config.t3.autoUpdateOnWake) {
       envVars.push(`T3_SKIP_LATEST_UPDATE=1`);
     }
+    // A woken VM may already run something newer (it updated itself, or the release lookup is
+    // cached): moving it to the version fresh chats get must never downgrade it
+    if (opts.t3Version) envVars.push("T3_NO_DOWNGRADE=1");
     const bootAcpAgents = opts.installProviderRuntimes ? (this.config.t3.prepareAcpAgents ?? []) : [];
     const bootProviders = opts.installProviderRuntimes ? (this.config.t3.installProviders ?? []) : [];
     if (this.config.vmTransport?.type === "tailcat") {

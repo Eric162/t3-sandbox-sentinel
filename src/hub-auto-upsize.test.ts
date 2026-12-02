@@ -864,11 +864,14 @@ describe("watchdog autoUpsize propagation", () => {
 
 describe("t3.autoUpdateOnWake", () => {
   const provisionScript = (boat: MiniBoatClient) => boat.execScripts.filter((c) => c.includes("provision-base.sh")).at(-1);
-  async function wakeWith(patch: (cfg: SentinelConfig) => void, bakedVersion?: string) {
+  async function wakeWith(patch: (cfg: SentinelConfig) => void, bakedVersion?: string, latestRelease = "latest") {
     const setup = await setupHub((c) => {
       c.boat.autoUpsize = undefined;
       patch(c);
     });
+    // The release lookup on the Hub; "latest" means it failed
+    (setup.handle.hub as unknown as { lifecycle: { resolveLatestT3Version: () => Promise<string> } }).lifecycle.resolveLatestT3Version =
+      async () => latestRelease;
     if (bakedVersion) setup.handle.state.setBake("base", { snapshot: "base-t3", t3Version: bakedVersion, bakedAt: new Date().toISOString() });
     setup.handle.state.updateHubSandbox("sb-1", (s) => {
       s.phase = "sleeping";
@@ -877,13 +880,23 @@ describe("t3.autoUpdateOnWake", () => {
     return setup;
   }
 
-  test("a woken VM is moved to the version fresh chats get", async () => {
+  test("a woken VM is moved to the newest release fresh chats get, never to the older baked one", async () => {
     const { boat } = await wakeWith((c) => {
       c.t3 = { ...c.t3, version: "latest", channel: "nightly", autoUpdateOnWake: true };
-    }, "t3 v0.1.14-nightly.20261130.5508");
+    }, "t3 v0.1.14-nightly.20261130.5508", "0.1.14-nightly.20261202.5597");
     const script = provisionScript(boat);
-    expect(script).toContain("T3_VERSION='0.1.14-nightly.20261130.5508'");
+    expect(script).toContain("T3_VERSION='0.1.14-nightly.20261202.5597'");
+    expect(script).toContain("T3_NO_DOWNGRADE=1");
     expect(script).not.toContain("T3_SKIP_LATEST_UPDATE");
+  });
+
+  test("when the release lookup fails the woken VM keeps its version", async () => {
+    const { boat } = await wakeWith((c) => {
+      c.t3 = { ...c.t3, version: "latest", channel: "nightly", autoUpdateOnWake: true };
+    }, "t3 v0.1.14-nightly.20261130.5508", "latest");
+    const script = provisionScript(boat);
+    expect(script ?? "").not.toContain("T3_NO_DOWNGRADE");
+    expect(script ?? "").not.toContain("T3_VERSION='0.1.14-nightly.20261130.5508'");
   });
 
   test("an exact t3.version wins over the baked one", async () => {

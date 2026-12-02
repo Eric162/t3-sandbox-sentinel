@@ -6387,7 +6387,7 @@ export class HubServer {
       const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
-      const wakeT3Version = this.config.t3.autoUpdateOnWake ? this.wakeT3Version() : undefined;
+      const wakeT3Version = this.config.t3.autoUpdateOnWake ? await this.wakeT3Version() : undefined;
       const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || wakeT3Version);
       if (needsVmProvision) {
         step = "provision-vm";
@@ -8014,15 +8014,17 @@ export class HubServer {
   }
 
   /**
-   * The T3 version a woken VM should run: the one fresh chats get. An exact `t3.version` (set by a
-   * self-update too), else the version the base snapshot was baked with, else `latest` (the channel's
-   * newest, which on nightly can be ahead of the app).
+   * The exact T3 version a woken VM should run: the one fresh chats get. An exact `t3.version` (set
+   * by a self-update too) as is. With `latest`, fresh chats end up on the channel's newest release
+   * (snapshot VMs run `t3 update`, others install it), so that release, resolved once on the Hub
+   * and cached; the VM never queries GitHub itself. Undefined when the lookup fails: the VM keeps
+   * its version rather than being moved to a guess. Provisioning never downgrades a woken VM.
    */
-  wakeT3Version(): string {
+  async wakeT3Version(): Promise<string | undefined> {
     const configured = this.config.t3.version;
     if (configured && configured !== "latest") return configured;
-    const baked = this.state.getBake("base")?.t3Version?.replace(/^t3 v/, "").trim();
-    return baked && baked !== "unknown" ? baked : "latest";
+    const exact = await this.lifecycle.resolveLatestT3Version();
+    return exact && exact !== "latest" ? exact : undefined;
   }
 
   /** Makes the descriptor (and so the `subscribeServerLifecycle` replay) report this version. */
