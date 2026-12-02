@@ -282,6 +282,12 @@ export interface LlmProxyConfig {
   upstreamUrl: string;
   /** Real upstream API key/token — stays strictly on sentinel; VMs receive a per-sandbox ephemeral token! */
   upstreamApiKey: string;
+  /**
+   * Also route Codex through this proxy: VMs get a `~/.codex/config.toml` whose model provider is the
+   * proxy (Responses API) with the per-sandbox token. Needs an upstream that serves `/v1/responses`
+   * (e.g. CLIProxyAPI).
+   */
+  codex?: boolean;
 }
 
 export interface UpstreamMcpServerConfig {
@@ -373,6 +379,21 @@ export type SandboxProviderConfig =
       options?: Record<string, unknown>;
       sizeMap?: Record<string, unknown>;
       sentinelLabel?: string;
+    }
+  | {
+      /** Daytona (daytona.io) sandboxes over the REST/toolbox APIs. Boots from a Daytona snapshot; T3 installs at boot. */
+      type: "daytona";
+      /** Resolved API key (`provider.apiKey`, else env `DAYTONA_API_KEY`); empty when neither is set. */
+      apiKey: string;
+      apiUrl?: string;
+      /** Daytona snapshot chat VMs boot from (default `t3e-base`). */
+      snapshot?: string;
+      /** Sentinel size name -> Daytona snapshot (sizes are fixed per snapshot on Daytona). */
+      sizeSnapshots?: Record<string, string>;
+      /** Region: `us` or `eu`. */
+      target?: string;
+      /** Label value separating several Sentinels in one Daytona org. */
+      instance?: string;
     }
   | {
       /** Celesto (celesto.ai) cloud computers over the REST API. No snapshots: T3 installs at boot. */
@@ -468,6 +489,8 @@ export interface SentinelConfig {
     prepareAcpAgents?: string[];
     /** Optional managed provider instance IDs to pre-install into `baseSnapshot` during `bake base` (e.g. ["antigravity"]); every bake verifies them. */
     installProviders?: string[];
+    /** Refresh provider CLIs (Claude, Codex) to latest on every VM boot and wake, and hide stale "update available" advisories (default true). */
+    updateProviderClis?: boolean;
     /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
     preinstallBrowser?: boolean;
     /**
@@ -528,6 +551,8 @@ export interface SentinelConfig {
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
+  /** How VMs reach this Sentinel (watchdog, LLM/MCP proxies). Default: public HTTPS on each host. */
+  vmTransport?: VmTransportConfig;
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
   provider?: SandboxProviderConfig;
   /** Optional link security hardening (Cloudflare Access JWT verification + rate limiting). */
@@ -580,6 +605,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     settingsFile: parsed.t3?.settingsFile ? resolve(parsed.t3.settingsFile) : undefined,
     prepareAcpAgents: Array.isArray(parsed.t3?.prepareAcpAgents) ? parsed.t3.prepareAcpAgents.map(String) : undefined,
     installProviders: Array.isArray(parsed.t3?.installProviders) ? parsed.t3.installProviders.map(String) : undefined,
+    updateProviderClis: parsed.t3?.updateProviderClis === false ? false : undefined,
     preinstallBrowser: parsed.t3?.preinstallBrowser === true,
     persistProviderSessions: Array.isArray(parsed.t3?.persistProviderSessions)
       ? parsed.t3.persistProviderSessions.map((id) => {
@@ -684,6 +710,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       host: requireString(parsed.llmProxy.host, "llmProxy.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
       upstreamUrl: requireString(parsed.llmProxy.upstreamUrl, "llmProxy.upstreamUrl").replace(/\/+$/, ""),
       upstreamApiKey: requireSecret(parsed.llmProxy.upstreamApiKey, "llmProxy.upstreamApiKey"),
+      ...((parsed.llmProxy as { codex?: unknown }).codex === true ? { codex: true } : {}),
     };
   }
 
@@ -784,6 +811,22 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         options: parsed.provider.options,
         sizeMap: parsed.provider.sizeMap,
         sentinelLabel: parsed.provider.sentinelLabel,
+      };
+    } else if (parsed.provider.type === "daytona") {
+      const raw = parsed.provider as Record<string, unknown>;
+      const str = (v: unknown) => (typeof v === "string" && v.trim() && !/^\$\{[A-Z0-9_]+\}$/.test(v.trim()) ? v.trim() : undefined);
+      const sizeSnapshots =
+        raw.sizeSnapshots && typeof raw.sizeSnapshots === "object"
+          ? Object.fromEntries(Object.entries(raw.sizeSnapshots as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+          : undefined;
+      provider = {
+        type: "daytona",
+        apiKey: str(raw.apiKey) ?? (process.env.DAYTONA_API_KEY ?? "").trim(),
+        ...(str(raw.apiUrl) ?? process.env.DAYTONA_API_URL?.trim() ? { apiUrl: str(raw.apiUrl) ?? process.env.DAYTONA_API_URL!.trim() } : {}),
+        ...(str(raw.snapshot) ? { snapshot: str(raw.snapshot) } : {}),
+        ...(sizeSnapshots ? { sizeSnapshots } : {}),
+        ...(str(raw.target) ? { target: str(raw.target) } : {}),
+        ...(str(raw.instance) ? { instance: str(raw.instance) } : {}),
       };
     } else if (parsed.provider.type === "celesto") {
       const raw = parsed.provider as Record<string, unknown>;
@@ -956,6 +999,24 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
+  let vmTransport: VmTransportConfig | undefined;
+  const rawTransport = (parsed as { vmTransport?: Record<string, unknown> }).vmTransport;
+  if (rawTransport && rawTransport.type === "tailcat") {
+    const port = (v: unknown, def: number, name: string) => {
+      if (v === undefined || v === null) return def;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 65535) throw new Error(`Config "${name}" must be a port number`);
+      return v;
+    };
+    vmTransport = {
+      type: "tailcat",
+      hubAddr: requireString(rawTransport.hubAddr, "vmTransport.hubAddr"),
+      localPort: port(rawTransport.localPort, 18787, "vmTransport.localPort"),
+      hubPort: port(rawTransport.hubPort, listenPort, "vmTransport.hubPort"),
+    };
+  } else if (rawTransport) {
+    throw new Error(`Unsupported vmTransport.type "${String(rawTransport.type)}"`);
+  }
+
   return {
     domain,
     controlHost,
@@ -970,6 +1031,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     llmProxy,
     mcpProxy,
     hub,
+    ...(vmTransport ? { vmTransport } : {}),
     provider,
     selfUpdate,
     agentConfig,
@@ -1142,4 +1204,30 @@ function requireSecret(val: unknown, name: string): string {
     throw new Error(`Config "${name}" references unset environment variable ${s}`);
   }
   return s;
+}
+
+/**
+ * VMs reach Sentinel over tailcat instead of public HTTPS: each VM runs `tailcat forward` to
+ * `hubAddr` (published on this host by `tailcat serve <hubPort>`) and maps Sentinel's hostnames to
+ * 127.0.0.1, so requests keep their Host header and Sentinel's host routing still works.
+ */
+export interface VmTransportConfig {
+  type: "tailcat";
+  /** This host's tailcat address (`tc...`), from `tailcat serve`. */
+  hubAddr: string;
+  /** Port the VM listens on for the forward (default 18787). */
+  localPort: number;
+  /** Sentinel's port on this host that tailcat serves (default `listenPort`). */
+  hubPort: number;
+}
+
+/** Base URL a VM uses to reach one of Sentinel's hosts (watchdog, LLM proxy, MCP proxy). */
+export function vmFacingUrl(config: Pick<SentinelConfig, "vmTransport">, host: string): string {
+  const t = config.vmTransport;
+  return t?.type === "tailcat" ? `http://${host}:${t.localPort}` : `https://${host}`;
+}
+
+/** Hostnames a VM must resolve to 127.0.0.1 under the tailcat transport. */
+export function vmFacingHosts(config: SentinelConfig): string[] {
+  return [config.controlHost, config.llmProxy?.host, config.mcpProxy?.host].filter((h): h is string => !!h);
 }

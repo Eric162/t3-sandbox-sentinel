@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { AgentConfigSync } from "./agent-config-sync.ts";
 import {
   CELESTO_MISSING_KEY_MESSAGE,
+  DAYTONA_MISSING_KEY_MESSAGE,
   asSandboxProvider,
   createSandboxProvider,
   type LegacyBoatClient,
@@ -298,6 +299,9 @@ async function main(): Promise<void> {
       }
       const versionWarning = hubT3VersionWarning(config);
       if (versionWarning) console.warn(versionWarning);
+      if (config.provider?.type === "daytona" && !config.provider.apiKey) {
+        throw new Error(DAYTONA_MISSING_KEY_MESSAGE);
+      }
       const handle = createSentinelServer(config);
       console.log(`[sentinel] listening on http://${handle.server.hostname}:${handle.server.port}`);
       console.log(`[sentinel] control panel: https://${config.controlHost}`);

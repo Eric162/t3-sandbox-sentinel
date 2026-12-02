@@ -155,6 +155,7 @@ trap '[ -n "$child" ] && kill "$child" 2>/dev/null; exit 0' TERM INT
 while true; do
   mkdir -p "$(dirname "$log")"
   (
+    if [ -d "$HOME/.npm-global/bin" ]; then PATH="$HOME/.npm-global/bin:$PATH"; export PATH; fi
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
     exec 9>&- "${cmd[@]}"
@@ -214,6 +215,33 @@ sup_child_alive() {
   [ -n "$child" ] && kill -0 "$child" 2>/dev/null
 }
 
+# --- Provider CLIs in a user-owned npm prefix ---
+# Some images (Daytona's) keep global npm packages in a root-owned /usr/local, so T3's own provider
+# update (`npm i -g`) fails with EACCES. Global installs move to ~/.npm-global, ahead on PATH, and
+# the provider CLIs are refreshed there in the background on every boot and wake so a VM reports
+# current versions without slowing the boot. T3_UPDATE_PROVIDER_CLIS=0 skips the refresh.
+npm_user_prefix="$HOME/.npm-global"
+if command -v npm >/dev/null 2>&1 && [ ! -w "$(npm prefix -g 2>/dev/null || echo /)/lib" ]; then
+  mkdir -p "$npm_user_prefix/bin" "$npm_user_prefix/lib"
+  npm config set prefix "$npm_user_prefix" >/dev/null 2>&1 || true
+  for rc in "$HOME/.profile" "$HOME/.bashrc"; do
+    # shellcheck disable=SC2016 # expanded by the login shell
+    grep -qs '.npm-global/bin' "$rc" || echo 'export PATH="$HOME/.npm-global/bin:$PATH"' >>"$rc"
+  done
+fi
+if [ -d "$npm_user_prefix/bin" ]; then
+  case ":$PATH:" in *":$npm_user_prefix/bin:"*) ;; *) export PATH="$npm_user_prefix/bin:$PATH" ;; esac
+  if [ "$BAKE_CLEAN" != "1" ] && [ "${T3_UPDATE_PROVIDER_CLIS:-1}" = "1" ]; then
+    provider_pkgs=()
+    command -v claude >/dev/null 2>&1 && provider_pkgs+=("@anthropic-ai/claude-code@latest")
+    command -v codex >/dev/null 2>&1 && provider_pkgs+=("@openai/codex@latest")
+    if [ "${#provider_pkgs[@]}" -gt 0 ]; then
+      nohup setsid npm i -g --no-fund --no-audit "${provider_pkgs[@]}" \
+        >"$sentinel_dir/provider-cli-update.log" 2>&1 </dev/null &
+    fi
+  fi
+fi
+
 # --- T3 service (systemd unit or supervisor loop) ---
 t3_service_install() {
   if [ "$supervisor_mode" = "1" ]; then
@@ -254,9 +282,54 @@ t3_services_stop() {
   fi
 }
 
+# --- Optional tailcat transport (vmTransport: tailcat) ---
+# The VM reaches Sentinel (watchdog, LLM/MCP proxies) through `tailcat forward` to the Sentinel host's
+# tailcat address instead of public HTTPS. Sentinel's hostnames resolve to 127.0.0.1 so requests keep
+# their Host header. Supervised in every mode; the loop re-adds the hosts entries before each start
+# because container runtimes may rewrite /etc/hosts on restart.
+if [ -n "${T3_TAILCAT_HUB:-}" ]; then
+  tc_bin="$(command -v tailcat || true)"
+  if [ -z "$tc_bin" ]; then
+    tc_ver="${T3_TAILCAT_VERSION:-0.8.0}"
+    case "$(uname -m)" in x86_64) tc_arch=amd64 ;; aarch64 | arm64) tc_arch=arm64 ;; *) tc_arch="$(uname -m)" ;; esac
+    mkdir -p "$HOME/.local/bin"
+    curl -fsSL "https://github.com/tailscale/tailcat/releases/download/v${tc_ver}/tailcat_${tc_ver}_linux_${tc_arch}.tar.gz" |
+      tar -xz -C "$HOME/.local/bin" tailcat
+    tc_bin="$HOME/.local/bin/tailcat"
+  fi
+  # The forward keeps listening after the Hub's `tailcat serve` restarts, but its tunnel is dead and
+  # every request hangs. A probe through the tunnel every 20s ends the loop after 3 straight
+  # failures (no HTTP response at all) so the supervisor starts a fresh forward.
+  # shellcheck disable=SC2016 # expanded by the supervisor's bash -c
+  tc_loop='for h in $T3_TAILCAT_HOSTS; do grep -qE "^127\.0\.0\.1[[:space:]](.*[[:space:]])?$h([[:space:]]|\$)" /etc/hosts || echo "127.0.0.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; done
+"$0" forward --key=new "$T3_TAILCAT_HUB" "$T3_TAILCAT_PORT:$T3_TAILCAT_HUB_PORT" & fwd=$!
+trap "kill $fwd 2>/dev/null" EXIT TERM INT
+probe_host="${T3_TAILCAT_HOSTS%% *}"; fails=0; sleep 15
+while kill -0 "$fwd" 2>/dev/null; do
+  code="$(curl -s -m 8 -o /dev/null -w "%{http_code}" -H "Host: ${probe_host:-localhost}" "http://127.0.0.1:$T3_TAILCAT_PORT/health" || true)"
+  if [ "${code:-000}" = "000" ]; then fails=$((fails + 1)); else fails=0; fi
+  if [ "$fails" -ge 3 ]; then echo "[tailcat] Hub unreachable through the tunnel 3 times; reconnecting" >&2; break; fi
+  sleep 20
+done'
+  write_supervisor tailcat "$sentinel_dir/tailcat.log" env \
+    T3_TAILCAT_HOSTS="${T3_TAILCAT_HOSTS:-}" T3_TAILCAT_HUB="$T3_TAILCAT_HUB" \
+    T3_TAILCAT_PORT="${T3_TAILCAT_PORT:-18787}" T3_TAILCAT_HUB_PORT="${T3_TAILCAT_HUB_PORT:-8080}" \
+    bash -c "$tc_loop" "$tc_bin"
+  sup_restart tailcat
+fi
+
 restart_t3=0
 t3_binary_changed=0
 installed_ver="$("$t3" --version 2>/dev/null || true)"
+
+# With T3_NO_DOWNGRADE=1 (a woken VM moved to the version fresh chats get), true when the installed
+# T3 is already newer than T3_VERSION, so it is kept instead of reinstalled older
+t3_keep_newer() {
+  [ "${T3_NO_DOWNGRADE:-0}" = "1" ] || return 1
+  local have="${installed_ver#t3 v}"
+  [ -n "$have" ] && [ "$have" != "$installed_ver" ] || return 1
+  [ "$(printf '%s\n%s\n' "$have" "$T3_VERSION" | sort -V | tail -n 1)" = "$have" ] && [ "$have" != "$T3_VERSION" ]
+}
 
 # Runs the T3 installer with the given env assignments; on failure shows the end of its log
 install_t3() {
@@ -299,7 +372,7 @@ elif [ "$T3_VERSION" = "latest" ]; then
       t3_binary_changed=1
     fi
   fi
-elif [ "$installed_ver" != "t3 v$T3_VERSION" ]; then
+elif [ "$installed_ver" != "t3 v$T3_VERSION" ] && ! t3_keep_newer; then
   install_t3 T3CODE_VERSION="$T3_VERSION"
   restart_t3=1
   t3_binary_changed=1

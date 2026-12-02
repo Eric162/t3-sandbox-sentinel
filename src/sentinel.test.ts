@@ -4012,6 +4012,26 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(record.wakeFailure ?? null).toBeNull();
     });
 
+    test("thread titles for chats on different VMs come from the Hub, without waking a parked VM", async () => {
+      const { boat, handle, client } = await parkedChat("park-titles", { vms: 2 });
+      expect(exitOf(await launchAnother(client, handle, "thread-q"))._tag).toBe("Success");
+      await client.waitForFrame(shellThreadUpdate("thread-q", (t) => t.status === "running"));
+      const rows = await shellThreads(client, "shell-titles");
+      const titleOf = (id: string) => rows.find((t) => t.id === id)?.title;
+      const ids = ["thread-p", "thread-q", "thread-unknown"];
+      client.request("titles", "orchestration.getThreadTitles", { threadIds: ids });
+      client.request("meta", "orchestration.getThreadLinkMetadata", { threadIds: ids });
+      const titles = await exitFrame(client, "titles");
+      expect((titles.exit as { value: unknown }).value).toEqual({ "thread-p": titleOf("thread-p"), "thread-q": titleOf("thread-q") });
+      if (t3Contracts) expect(t3Contracts.decodeFrame("orchestration.getThreadTitles", titles)).toEqual([{ ok: true }]);
+      const meta = await exitFrame(client, "meta");
+      const value = (meta.exit as { value: Record<string, { title: string; projectId: string | null }> }).value;
+      expect(Object.keys(value).sort()).toEqual(["thread-p", "thread-q"]);
+      expect(value["thread-p"].projectId).toBe(hubProjectIdOf(handle));
+      if (t3Contracts) expect(t3Contracts.decodeFrame("orchestration.getThreadLinkMetadata", meta)).toEqual([{ ok: true }]);
+      expect(boat.resumed).toEqual([]);
+    });
+
     test("opening a parked chat serves its cached history and never wakes its VM", async () => {
       const { boat, handle, client, vm, sandboxId } = await parkedChat("park-open");
       const seenBefore = vm.seenMethods.length;
@@ -11116,4 +11136,80 @@ describe("preview frame flow control at the Hub (hub-media)", () => {
     expect(before.fps).toBeLessThan(4.5);
     expect(after.fps).toBeGreaterThan(before.fps * 1.25);
   }, 20_000);
+});
+
+describe("slot races found by the TLA+ model (tla/SlotLifecycle.tla)", () => {
+  test("the reaper leaves a slot that was spawned after its list was taken", async () => {
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    boat.snapshots.add("env-my-app");
+    const lifecycle = new LifecycleManager(config, state, boat);
+    const realList = boat.list.bind(boat);
+    let spawned: string | null = null;
+    boat.list = async () => {
+      const before = await realList(); // the provider's answer predates the spawn
+      spawned = (await lifecycle.spawn("my-app")).slot.sandboxId;
+      boat.list = realList;
+      return before;
+    };
+    await lifecycle.reaperTick();
+    const slot = state.listSlots().find((s) => s.sandboxId === spawned)!;
+    expect(slot.phase).toBe("running");
+    await lifecycle.reaperTick();
+    expect(boat.deleted).not.toContain(spawned);
+  });
+
+  test("a queued watchdog event for a replaced VM does not touch the new one", async () => {
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    boat.snapshots.add("env-my-app");
+    const lifecycle = new LifecycleManager(config, state, boat);
+    const first = await lifecycle.spawn("my-app");
+    const slotName = first.slot.name;
+    const oldId = first.slot.sandboxId!;
+    // The replace holds the lock while deleting the old VM; the event for the old VM is checked then and queues behind it
+    let releaseDelete!: () => void;
+    let deleting = false;
+    const realDelete = boat.delete.bind(boat);
+    boat.delete = async (id: string) => {
+      if (id === oldId && !deleting) {
+        deleting = true;
+        await new Promise<void>((r) => (releaseDelete = r));
+      }
+      return realDelete(id);
+    };
+    const replaced = lifecycle.spawn("my-app", { slot: slotName, replace: true });
+    for (let i = 0; i < 200 && !deleting; i++) await Bun.sleep(5);
+    expect(state.getSlot(slotName)!.sandboxId).toBe(oldId);
+    const event = lifecycle.handleWatchdogEvent({ slot: slotName, sandboxId: oldId, event: "all-archived" });
+    releaseDelete();
+    const second = await replaced;
+    await event;
+    const newId = second.slot.sandboxId!;
+    expect(newId).not.toBe(oldId);
+    expect(boat.deleted).not.toContain(newId);
+    expect(state.getSlot(slotName)!.sandboxId).toBe(newId);
+    expect(state.getSlot(slotName)!.phase).toBe("running");
+  });
+
+  test("orphan cleanup waits while a bake's boat.create is pending", async () => {
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const lifecycle = new LifecycleManager(config, state, boat);
+    let release!: () => void;
+    boat.createGate = new Promise<void>((r) => (release = r));
+    const bake = lifecycle.bake("base").catch(() => {});
+    await Bun.sleep(20);
+    // The provider already lists the VM being created; its id is not known yet
+    const listedId = "sb-listed-early";
+    boat.sandboxes.set(listedId, { id: listedId, name: `${config.boat.sandboxPrefix}bake-base-x`, state: "running", stoppedAt: null });
+    await lifecycle.reaperTick();
+    expect(boat.deleted).not.toContain(listedId);
+    release();
+    boat.createGate = null;
+    await bake;
+  });
 });

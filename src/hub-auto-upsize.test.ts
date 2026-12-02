@@ -862,6 +862,56 @@ describe("watchdog autoUpsize propagation", () => {
   });
 });
 
+describe("t3.autoUpdateOnWake", () => {
+  const provisionScript = (boat: MiniBoatClient) => boat.execScripts.filter((c) => c.includes("provision-base.sh")).at(-1);
+  async function wakeWith(patch: (cfg: SentinelConfig) => void, bakedVersion?: string, latestRelease = "latest") {
+    const setup = await setupHub((c) => {
+      c.boat.autoUpsize = undefined;
+      patch(c);
+    });
+    // The release lookup on the Hub; "latest" means it failed
+    (setup.handle.hub as unknown as { lifecycle: { resolveLatestT3Version: () => Promise<string> } }).lifecycle.resolveLatestT3Version =
+      async () => latestRelease;
+    if (bakedVersion) setup.handle.state.setBake("base", { snapshot: "base-t3", t3Version: bakedVersion, bakedAt: new Date().toISOString() });
+    setup.handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await setup.handle.hub!.wakeHubSandbox("sb-1");
+    return setup;
+  }
+
+  test("a woken VM is moved to the newest release fresh chats get, never to the older baked one", async () => {
+    const { boat } = await wakeWith((c) => {
+      c.t3 = { ...c.t3, version: "latest", channel: "nightly", autoUpdateOnWake: true };
+    }, "t3 v0.1.14-nightly.20261130.5508", "0.1.14-nightly.20261202.5597");
+    const script = provisionScript(boat);
+    expect(script).toContain("T3_VERSION='0.1.14-nightly.20261202.5597'");
+    expect(script).toContain("T3_NO_DOWNGRADE=1");
+    expect(script).not.toContain("T3_SKIP_LATEST_UPDATE");
+  });
+
+  test("when the release lookup fails the woken VM keeps its version", async () => {
+    const { boat } = await wakeWith((c) => {
+      c.t3 = { ...c.t3, version: "latest", channel: "nightly", autoUpdateOnWake: true };
+    }, "t3 v0.1.14-nightly.20261130.5508", "latest");
+    const script = provisionScript(boat);
+    expect(script ?? "").not.toContain("T3_NO_DOWNGRADE");
+    expect(script ?? "").not.toContain("T3_VERSION='0.1.14-nightly.20261130.5508'");
+  });
+
+  test("an exact t3.version wins over the baked one", async () => {
+    const { boat } = await wakeWith((c) => {
+      c.t3 = { ...c.t3, version: "0.1.15", autoUpdateOnWake: true };
+    }, "t3 v0.1.14");
+    expect(provisionScript(boat)).toContain("T3_VERSION='0.1.15'");
+  });
+
+  test("off by default: a wake with nothing to refresh does not reprovision", async () => {
+    const { boat } = await wakeWith(() => {}, "t3 v0.1.14");
+    expect(provisionScript(boat)).toBeUndefined();
+  });
+});
+
 describe("Hub automatic sandbox upsize", () => {
   test("overloaded event stops, persists the new size, resumes the same sandbox, and continues only interrupted top-level chats", async () => {
     const { handle, boat, vm, cfg, dir } = await setupHub();
@@ -911,6 +961,19 @@ describe("Hub automatic sandbox upsize", () => {
     const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
     expect(result.ok && result.continuedThreadIds).toEqual(["thread-live"]);
     expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-live"]);
+  });
+
+  test("a provider that cannot resize is never stopped for an upsize (Daytona)", async () => {
+    const { handle, boat } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const provider = (handle.hub as unknown as { boat: { resizable?: boolean } }).boat;
+    Object.defineProperty(provider, "resizable", { value: false });
+    const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(result).toMatchObject({ ok: false, skipped: "unsupported-provider" });
+    expect(boat.stopped).toEqual([]);
+    expect(boat.resumed).toEqual([]);
+    expect(handle.state.getHubSandbox("sb-1")?.size).toBe("large");
+    expect(handle.state.getHubSandbox("sb-1")?.upsizedAt).toBeFalsy();
   });
 
   test("autoContinue false performs the resize without dispatching a continuation", async () => {
@@ -1290,5 +1353,110 @@ describe("Hub VM health (observational)", () => {
     handle.hub!.sweepVmHealth();
     await handle.hub!.wakeHubSandbox("sb-1");
     expect((await status(handle)).health).toMatchObject({ class: "unknown", chats: [] });
+  });
+});
+
+describe("Hub sandbox races found by the TLA+ model (tla/HubSandbox.tla, tla/ThreadBinding.tla)", () => {
+  type RaceInternals = {
+    inFlightWakes: Map<string, Promise<HubSandboxRecord>>;
+    bridges: Map<string, unknown>;
+    threadToSandbox: Map<string, string>;
+    bindThreadToSandbox(threadId: string, sandboxId: string): void;
+    ensureBridgeOpen(sb: HubSandboxRecord, timeoutMs?: number): Promise<unknown>;
+  };
+  const raw = (handle: SentinelServerHandle) => handle.hub as unknown as RaceInternals;
+
+  test("wakes asked for during a sleep join one wake that resumes after the pause", async () => {
+    const { boat, handle } = await setupHub();
+    let releaseStop!: () => void;
+    const realStop = boat.stop.bind(boat);
+    boat.stop = async (id: string) => {
+      await new Promise<void>((r) => (releaseStop = r));
+      return realStop(id);
+    };
+    const sleeping = handle.hub!.sleepHubSandbox("sb-1");
+    await waitFor(() => !!releaseStop);
+    const wakes = [handle.hub!.wakeHubSandbox("sb-1"), handle.hub!.wakeHubSandbox("sb-1")];
+    releaseStop();
+    await sleeping;
+    const [a, b] = await Promise.all(wakes);
+    expect(a.phase).toBe("running");
+    expect(b.phase).toBe("running");
+    expect(boat.resumed).toHaveLength(1);
+    expect(handle.state.getHubSandbox("sb-1")!.phase).toBe("running");
+  });
+
+  test("a destroy waits for the wake in flight before deleting the VM", async () => {
+    const { boat, handle } = await setupHub();
+    await handle.hub!.sleepHubSandbox("sb-1");
+    let releaseResume!: () => void;
+    boat.resumeGate = new Promise<void>((r) => (releaseResume = r));
+    const wake = handle.hub!.wakeHubSandbox("sb-1").catch(() => null);
+    await waitFor(() => raw(handle).inFlightWakes.has("sb-1"));
+    const destroy = handle.hub!.destroyHubSandbox("sb-1", "test", { pull: false });
+    await Bun.sleep(30);
+    expect(boat.sandboxes.has("sb-1")).toBe(true);
+    releaseResume();
+    boat.resumeGate = null;
+    await wake;
+    await destroy;
+    expect(boat.sandboxes.has("sb-1")).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")).toBeUndefined();
+    // No wake starts on a VM being destroyed
+    await expect(handle.hub!.wakeHubSandbox("sb-1")).rejects.toThrow();
+  });
+
+  test("the reaper leaves a record woken after its list, and drops the bridge of one it marks asleep", async () => {
+    const { boat, handle } = await setupHub();
+    const sb = boat.sandboxes.get("sb-1")!;
+    sb.state = "stopped";
+    sb.stoppedAt = new Date().toISOString();
+    // The list says stopped, but the VM woke right after it was taken
+    const realList = boat.list.bind(boat);
+    boat.list = async () => {
+      const before = (await realList()).map((s) => ({ ...s }));
+      handle.state.updateHubSandbox("sb-1", (s) => {
+        s.lastActiveAt = new Date(Date.now() + 1_000).toISOString();
+      });
+      return before;
+    };
+    await handle.lifecycle.reaperTick();
+    expect(handle.state.getHubSandbox("sb-1")!.phase).toBe("running");
+
+    // Really stopped outside the Hub: marked asleep, and no bridge stays routed to it
+    boat.list = realList;
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.lastActiveAt = new Date(Date.now() - 60_000).toISOString();
+    });
+    raw(handle).bridges.set("sb-1", { stop() {} });
+    await handle.lifecycle.reaperTick();
+    expect(handle.state.getHubSandbox("sb-1")!.phase).toBe("sleeping");
+    expect(raw(handle).bridges.has("sb-1")).toBe(false);
+  });
+
+  test("an upsize never records a size while an older wake is resuming the VM", async () => {
+    const { handle } = await setupHub();
+    await handle.hub!.sleepHubSandbox("sb-1");
+    raw(handle).inFlightWakes.set("sb-1", new Promise<HubSandboxRecord>(() => {}));
+    const res = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(res.ok).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")!.size).toBe("large");
+    raw(handle).inFlightWakes.delete("sb-1");
+  });
+
+  test("a chat moved to another VM leaves its old record, and destroying the old VM keeps its route", async () => {
+    const { vm, cfg, boat, handle } = await setupHub();
+    seedHubSandbox(handle, cfg, vm.url, "sb-2");
+    boat.sandboxes.set("sb-2", { id: "sb-2", name: "test-sb-2", state: "running", stoppedAt: null });
+    seedThread(handle, "sb-1", threadRow("t-move", "vm-proj-my-app", false));
+    raw(handle).bindThreadToSandbox("t-move", "sb-2");
+    expect(handle.state.getHubSandbox("sb-1")!.threadIds).not.toContain("t-move");
+    expect(handle.state.getHubSandbox("sb-2")!.threadIds).toContain("t-move");
+    // Even with a stale listing on the old record, its destroy does not unroute the chat
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.threadIds.push("t-move");
+    });
+    await handle.hub!.destroyHubSandbox("sb-1", "test", { pull: false });
+    expect(raw(handle).threadToSandbox.get("t-move")).toBe("sb-2");
   });
 });

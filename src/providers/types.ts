@@ -57,6 +57,12 @@ export interface CreateSandboxOptions {
 export interface SandboxProvider {
   readonly name: string;
   readonly capabilities: ReadonlySet<ProviderCapability>;
+  /**
+   * `false` when `resume(id, size)` cannot change a sandbox's size (e.g. Daytona fixes CPU, memory
+   * and disk on the snapshot), so the Hub never stops a busy VM for an upsize that would do nothing.
+   * Absent means resume honors the size.
+   */
+  readonly resizable?: boolean;
 
   create(opts: CreateSandboxOptions): Promise<string>;
   info(id: string): Promise<SandboxInfo>;

@@ -38,12 +38,12 @@ export interface VmMcpServerEntry {
  * Every server points at Sentinel's zero-trust MCP proxy with that VM's ephemeral `mcpToken` —
  * real Composio / Klav / SaaS keys never leave the Sentinel host.
  */
-export function buildVmMcpServersManifest(cfg: McpProxyConfig, mcpToken: string): VmMcpServerEntry[] {
+export function buildVmMcpServersManifest(cfg: McpProxyConfig, mcpToken: string, baseUrl = `https://${cfg.host}`): VmMcpServerEntry[] {
   return Object.keys(cfg.servers)
     .sort()
     .map((name) => ({
       name,
-      url: `https://${cfg.host}/${encodeURIComponent(name)}`,
+      url: `${baseUrl}/${encodeURIComponent(name)}`,
       headers: {
         Authorization: `Bearer ${mcpToken}`,
       },

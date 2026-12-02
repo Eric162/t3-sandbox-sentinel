@@ -345,3 +345,26 @@ describe("provision-base.sh t3 settings merge", () => {
     expect(existsSync(join(sentinelDir, "t3-settings.json"))).toBe(false);
   });
 });
+
+describe("t3_keep_newer (a woken VM is never downgraded)", () => {
+  const fn = SCRIPT.slice(SCRIPT.indexOf("t3_keep_newer() {"), SCRIPT.indexOf("\n}\n", SCRIPT.indexOf("t3_keep_newer() {")) + 3);
+  const keeps = (installed: string, want: string, noDowngrade = "1") => {
+    const dir = mkdtempSync(join(tmpdir(), "t3-keep-newer-"));
+    const file = join(dir, "check.sh");
+    writeFileSync(file, `${fn}\ninstalled_ver="$1"; T3_VERSION="$2"; T3_NO_DOWNGRADE="$3"\nt3_keep_newer\n`);
+    const res = Bun.spawnSync(["bash", file, installed, want, noDowngrade]);
+    rmSync(dir, { recursive: true, force: true });
+    return res.exitCode === 0;
+  };
+
+  test("keeps a newer nightly instead of reinstalling an older one", () => {
+    expect(keeps("t3 v0.1.14-nightly.20261202.5597", "0.1.14-nightly.20261130.5492")).toBe(true);
+    expect(keeps("t3 v0.1.15", "0.1.14-nightly.20261202.5597")).toBe(true);
+  });
+  test("upgrades an older or different install, and ignores the guard when not waking", () => {
+    expect(keeps("t3 v0.1.14-nightly.20261130.5492", "0.1.14-nightly.20261202.5597")).toBe(false);
+    expect(keeps("t3 v0.1.14-nightly.20261202.5597", "0.1.14-nightly.20261202.5597")).toBe(false);
+    expect(keeps("t3 v0.1.14-nightly.20261202.5597", "0.1.14-nightly.20261130.5492", "0")).toBe(false);
+    expect(keeps("", "0.1.14")).toBe(false);
+  });
+});
