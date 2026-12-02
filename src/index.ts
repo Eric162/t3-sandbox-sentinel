@@ -42,6 +42,14 @@ export interface SentinelServerHandle {
   stop: () => void;
 }
 
+export function hubT3VersionWarning(config: SentinelConfig): string | null {
+  if (!config.hub || config.t3.version !== "latest") return null;
+  return (
+    "[sentinel] warning: t3.version is \"latest\". Pin an exact T3 version in sentinel.yaml " +
+    "matching your Desktop/Mobile clients; \"latest\" can change under existing Hub chats and makes bakes harder to reproduce."
+  );
+}
+
 export function createSentinelServer(
   config: SentinelConfig,
   providerOrLegacy?: SandboxProvider | LegacyBoatClient,
@@ -267,6 +275,8 @@ async function main(): Promise<void> {
       if (config.provider?.type === "celesto" && !config.provider.apiKey) {
         throw new Error(CELESTO_MISSING_KEY_MESSAGE);
       }
+      const versionWarning = hubT3VersionWarning(config);
+      if (versionWarning) console.warn(versionWarning);
       const handle = createSentinelServer(config);
       console.log(`[sentinel] listening on http://${handle.server.hostname}:${handle.server.port}`);
       console.log(`[sentinel] control panel: https://${config.controlHost}`);

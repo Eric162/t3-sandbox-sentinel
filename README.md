@@ -24,7 +24,7 @@
 | **Settle / Archive a chat** | Keeps VM & disk around | **Archive destroys only that chat's Boat VM ($0)**; **settle parks it** (stopped, chat kept, not counted toward the limit) + revokes its ephemeral tokens & Klav sandbox |
 | **Adding new repos** | Hand-edit YAML & restart | **Automatic** via T3 Code's native Clone UI, the web Dashboard (`+ Add GitHub Repo`), API, or MCP |
 | **Live boot feedback** | Blind spinner or extra Mac CLI | **Native progress inside T3 Code UI** via `subscribeWorktreeSetup` (zero extra client install) |
-| **Secrets & LLM keys** | Plaintext API keys inside VMs | **Zero-trust**: per-sandbox ephemeral `LlmProxy` tokens + optional [Klav](https://klav.dev) (`klav-proxy` + ephemeral Tailnet) |
+| **Secrets & LLM keys** | Plaintext API keys inside VMs | **Zero-trust**: per-sandbox ephemeral `LlmProxy` tokens + optional [Klav](https://klav.dev) (Klav Cloud or self-hosted `klav-proxy`) |
 | **T3 Connect tunnels** | Consumes 1 tunnel per VM | **0 T3 Connect tunnels** (all traffic rides your own wildcard Cloudflare Tunnel) |
 
 ---
@@ -52,7 +52,7 @@ Sentinel host (Proxmox LXC / Docker — ~40MB RAM, zero project code runs here)
    ▼
 Disposable Boat VMs (`boat new --type large --from env-<project>`)
    ├── t3code.service (official `t3 serve`, auto-pinned to your Desktop/Mobile version)
-   ├── Optional Klav ephemeral sandbox (`klav-forward` over `tag:klav-sandbox` Tailnet — real API keys never enter VM)
+   ├── Optional Klav ephemeral sandbox (`klav-forward` to Klav Cloud or a self-hosted proxy — real API keys never enter VM)
    └── watchdog.mjs (0 npm deps)
          ├── Chat archived -> notifies sentinel -> destroys ONLY that VM ($0) + revokes tokens; settled -> parks it
          └── Idle (no agents, no CPU builds) -> pauses VM (never mutates golden snapshots)
@@ -83,7 +83,7 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 - **Git Identity in Every Chat VM (`git`, optional per-project override):** Set `git: { userName, userEmail }` in `sentinel.yaml` and sentinel runs `git config --global user.name/user.email` as the VM user before T3 starts on every new chat VM (and on wakes that re-provision), and in base and project bakes so snapshots carry it; `projects.<name>.git` (also accepted by `POST /api/projects` and `sentinel_add_project`) wins field by field. Unset, git is left as it is.
 - **Provider Sign-ins That Follow You (`t3.persistProviderSessions`):** Sign in to Antigravity or Devin once in any Hub chat and every later chat VM starts signed in. Sentinel captures the credential file from the signed-in VM into `<stateDir>/credentials/<instanceId>/` (dir 0700, file 0600, atomic, newer `expiry` wins), copies it into each new VM before T3 starts, pulls the CLI's refreshed copy before a VM is destroyed, and never bakes it into a snapshot. Signing out in T3 (or `sentinel forget-session <instanceId>`) deletes the stored copy. Setup steps: [Devin and Antigravity](#devin-and-antigravity).
 - **Zero-Trust LLM Proxy (`llmProxy:`):** Forward Claude/OpenAI requests to a private LAN/Tailscale gateway (e.g., `cliproxy`) without ever letting Boat VMs join your LAN or see your real API key. Each running VM receives a unique `t3llm_...` token that immediately returns `401` the moment the VM sleeps or is destroyed.
-- **Zero-Knowledge Secrets with [Klav](https://klav.dev) (`klav:`):** Supports Klav ADR 0036/0042 (`mode: proxy` with `klav-proxy` + ephemeral `tag:klav-sandbox` Tailscale + `klav-forward`) so agents can call external APIs (e.g. Northflank, GitHub, Cloudflare) without plaintext secrets ever entering the sandbox, revoking access automatically when the chat ends.
+- **Zero-Knowledge Secrets with [Klav](https://klav.dev) (`klav:`):** Supports Klav ADR 0036/0042 self-hosted proxies and the Klav Cloud hosted proxy (ADR 0051). With Klav Cloud, each Boat VM only runs `klav-forward` against `proxy.klav.dev`; no Tailscale, no plaintext API keys and no LLM keys enter the sandbox, and access is revoked automatically when the chat ends.
 - **Auto-Delete on Settle or Archive:** Configure `deleteWhen: archived-or-settled` (or `archived`) and `archiveAction: delete` (or `stop`). After `archiveGraceSecs` (default 20s), the VM is permanently deleted ($0/hr idle, no standby pool required). In the Hub, `settleAction: park` (default) keeps a VM whose chats are all settled (none archived or deleted) stopped instead. Before stopping it the Hub reads what the VM lists now and refuses the park (logged as `not parking <id>: chat <tid> is running` / `is not settled`) while any chat on it, delegated children included, still runs, or an open top-level chat is not settled; settling a delegated chat (e.g. through the MCP `t3_thread_organize` tool) never parks its parent's VM. Each park is logged with who asked (`— trigger: watchdog all-archived` or `— trigger: MCP t3_thread_organize settle of <thread> by "<client>"`). The same holds when the MCP `t3_thread_organize` tool archives (or, with `settleAction: delete`, settles) a chat: it deletes or stops the chat's VM only when the chat is one of the VM's top-level chats, the VM took the command, and afterwards the VM lists no open top-level chat and nothing running (otherwise only that chat is archived, logged as `not destroying <id>: …`, and the watchdog's `all-archived` closes the VM once its chats are done). If the VM's chats cannot be read, nothing is deleted; for a chat whose VM is asleep the tool fails with `sandbox_not_running` instead of deleting it. A parked VM: reading the chat never wakes it, it does not count toward `hub.maxSandboxes`, and once `boat.parkedTtlHours` (default `48` hours / 2 days) or `hub.maxParkedSandboxes` (default `8`, oldest first; `0` disables the cap) is exceeded, its Boat sandbox is deleted to free its snapshot and the chat stays listed read only. `settleAction: delete` deletes it as before.
 - **Archiving or Settling a Sleeping Chat Never Wakes Its VM:** When the app archives or settles a chat whose VM is asleep (idle or parked) and the chat has no live run, pending request or background work, the Hub updates the chat in every client at once, answers the app, and queues the command on the sandbox record (kept across Sentinel restarts). The VM gets the queued commands in order, before anything else, on its next wake; if every chat on it is then done, the same `deleteWhen` / `archiveAction` / `settleAction` policy applies without a wake (a delete waits `archiveGraceSecs`, and the queue goes with the VM). Logged as `[hub] chat <id> archived while <sandbox> sleeps: recorded without waking (N commands queued)`. Unarchive, unsettle and messages wake the VM as before.
 - **Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native `BoatProvider` by default AND a drop-in `SandboxSdkProvider` adapter so Daytona, E2B, Docker, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`.
@@ -179,6 +179,57 @@ Follow the agent-ready blueprint in [**`docs/AGENT-DEPLOY.md`**](docs/AGENT-DEPL
    *(Generate a fresh pairing link for each device — each code is single-use and multiple concurrent pairing codes are supported.)*
 
 4. **Code away:** Open your `Boat` environment in T3 Desktop or T3 Mobile, pick any repo, and send a message. Sentinel spawns a fresh Boat VM for that thread, streams live boot progress right inside T3, destroys the VM automatically when you **Archive** the chat, and parks it when you **Settle** it.
+
+---
+
+## Klav Cloud hosted proxy
+
+Klav can issue each chat VM a short-lived sandbox package whose outbound API calls go through the hosted proxy at `proxy.klav.dev` (ADR 0051). This is the simplest zero-trust setup: **no Tailscale, no `llmProxy`, and no real Anthropic/OpenAI/API key ever enters a Boat VM**. The VM sees only local `127.0.0.1:8790` URLs and the placeholder token `klav-placeholder`; `klav-forward` authenticates the sandbox to Klav Cloud.
+
+Copy-ready shape after replacing the issuer and artifact coordinates (Boat OAuth + persistent provider sign-ins + Claude/Codex through a `cliproxy` or provider profile):
+
+```yaml
+provider:
+  type: boat-api
+  clientId: ${BOAT_OAUTH_CLIENT_ID}
+
+t3:
+  version: 0.1.15                    # pin the exact version your clients run; avoid "latest"
+  channel: stable
+  settingsFile: /opt/t3-boat-sentinel/t3-settings.json
+  prepareAcpAgents: [devin]
+  installProviders: [antigravity]
+  persistProviderSessions: [antigravity, acpRegistry_devin]
+
+klav:
+  mode: proxy
+  issuerHome: /var/lib/klav-issuer    # KLAV_HOME of the approved issuer agent
+  issuerAgent: sandbox-issuer
+  defaultTtl: 8h
+  # No proxyPort for Klav Cloud: the issuer grant routes to proxy.klav.dev automatically.
+  forwarderUrl: https://example.com/klav-forward-linux-x86_64  # replace with the HTTPS artifact URL you pin
+  forwarderSha256: <64-hex-sha256-of-that-exact-binary>
+  anthropicProfile: cliproxy           # Claude Code -> http://127.0.0.1:8790/cliproxy
+  openaiProfile: cliproxy              # Codex/OpenAI-compatible clients -> same local forwarder profile
+
+projects:
+  my-app:
+    snapshot: env-my-app
+    repo: https://github.com/your-org/my-app.git
+    workdir: /home/user/my-app
+    klav:
+      profiles: [github]               # other non-LLM profiles, optional
+      # anthropicProfile/openaiProfile here override the top-level defaults field by field
+```
+
+Operational notes:
+
+- `klav.anthropicProfile` writes `~/.claude/settings.json` with `ANTHROPIC_BASE_URL=http://127.0.0.1:8790/<profile>` and `ANTHROPIC_AUTH_TOKEN=klav-placeholder`. `klav.openaiProfile` appends `OPENAI_BASE_URL` and `OPENAI_API_KEY=klav-placeholder` to `~/.klav-forward/env.sh` and `env.systemd`.
+- Effective LLM profile names are automatically included in the `--profile` list of `klav sandbox start`; they do not also need to be listed in `profiles`. Names must use Klav's safe alphabet: lowercase letters, digits and hyphens.
+- **Precedence:** when sentinel's legacy `llmProxy` is configured and active, it wins for Anthropic routing. Sentinel logs one warning if `klav.anthropicProfile` is also set; remove `llmProxy` for the Klav Cloud setup above. `mcpProxy` and `t3.persistProviderSessions` are independent and unchanged.
+- During `bake base`, `klav.forwarderUrl` + `klav.forwarderSha256` download `klav-forward`, verify it with `sha256sum`, and install it as `/usr/local/bin/klav-forward` mode `0755`. Both fields must be set together. `klav.forwardBinaryPath` remains supported for a locally built binary. With `klav.mode: proxy`, the bake fails clearly if no `klav-forward` is available.
+- `klav.proxyPort` is now optional. Keep it for a self-hosted `klav-proxy serve` when you need a non-default port; omit it for Klav Cloud so the `klav` CLI follows the issuer grant's hosted route. Self-hosted Tailscale settings (`tailscaleOauthFile`, `tailnetUpScriptPath`) remain backwards compatible but are unnecessary for Klav Cloud.
+- `klav sandbox start/stop --json` errors are surfaced with their structured `error`, `message` and `next` fields. Sandbox package material (`ksb1_...`) is redacted before errors are logged or stored. A hosted-proxy reset generally means re-linking/re-approving the issuer and re-baking `base-t3` with a current `klav-forward`.
 
 ---
 

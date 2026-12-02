@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
-import { parseGitIdentityConfig, type ProjectConfig, type SentinelConfig } from "./config.ts";
+import { parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
@@ -546,6 +546,8 @@ export interface AutoProjectInput {
   size?: string;
   klavProfiles?: string[];
   klavTtl?: string;
+  klavAnthropicProfile?: string;
+  klavOpenaiProfile?: string;
   /** Per-project git identity (`projects.<name>.git`); validated like the config file's. */
   git?: unknown;
   defaultProvider?: string;
@@ -624,6 +626,12 @@ export function buildAutoProjectConfig(input: AutoProjectInput): { name: string;
   ].join("\n");
   const bootCmd = `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
   const git = parseGitIdentityConfig(input.git, "git");
+  const klavProfiles = (input.klavProfiles ?? []).map((profile, i) => validateKlavProfileName(profile, `klavProfiles[${i}]`));
+  const klavAnthropicProfile = input.klavAnthropicProfile
+    ? validateKlavProfileName(input.klavAnthropicProfile, "klavAnthropicProfile")
+    : undefined;
+  const klavOpenaiProfile = input.klavOpenaiProfile ? validateKlavProfileName(input.klavOpenaiProfile, "klavOpenaiProfile") : undefined;
+  const hasKlavConfig = klavProfiles.length > 0 || !!input.klavTtl || !!klavAnthropicProfile || !!klavOpenaiProfile;
   const project: ProjectConfig = {
     snapshot: `env-${name}`,
     repo: remoteUrl,
@@ -633,8 +641,15 @@ export function buildAutoProjectConfig(input: AutoProjectInput): { name: string;
     ...(input.size ? { size: input.size } : {}),
     ...(input.defaultProvider ? { defaultProvider: input.defaultProvider } : {}),
     ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
-    ...(input.klavProfiles && input.klavProfiles.length > 0
-      ? { klav: { profiles: input.klavProfiles, ...(input.klavTtl ? { ttl: input.klavTtl } : {}) } }
+    ...(hasKlavConfig
+      ? {
+          klav: {
+            ...(klavProfiles.length > 0 ? { profiles: klavProfiles } : {}),
+            ...(input.klavTtl ? { ttl: input.klavTtl } : {}),
+            ...(klavAnthropicProfile ? { anthropicProfile: klavAnthropicProfile } : {}),
+            ...(klavOpenaiProfile ? { openaiProfile: klavOpenaiProfile } : {}),
+          },
+        }
       : {}),
     ...(git ? { git } : {}),
   };

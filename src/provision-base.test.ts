@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 
 const SCRIPT = readFileSync(join(import.meta.dir, "..", "scripts", "provision-base.sh"), "utf8");
 
@@ -179,5 +180,99 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     expect(Bun.file(join(userdataDir, "statev2.sqlite")).size).toBe(0);
     expect(Bun.file(join(cachesDir, "acp-auth-devin.json")).size).toBe(0);
     expect(readFileSync(join(cachesDir, "antigravity.json"), "utf8")).toContain('"installed":true');
+  });
+});
+
+describe("provision-base.sh klav-forward install", () => {
+  const installStep = SCRIPT.slice(SCRIPT.indexOf("# --- klav-forward install/verify"), SCRIPT.indexOf("# Pick the service manager"));
+
+  function fakeDownloadHome(binaryText: string): { home: string; sha: string } {
+    const home = mkdtempSync(join(tmpdir(), "t3-provision-klav-forward-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    mkdirSync(join(home, "bin"), { recursive: true });
+    mkdirSync(join(home, ".t3-sentinel"), { recursive: true });
+    writeFileSync(join(home, "payload"), binaryText);
+    const sha = createHash("sha256").update(binaryText).digest("hex");
+    const curl = join(home, "bin", "curl");
+    writeFileSync(
+      curl,
+      `#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+cp "$HOME/payload" "$out"
+`,
+    );
+    chmodSync(curl, 0o755);
+    const sha256sum = join(home, "bin", "sha256sum");
+    writeFileSync(sha256sum, '#!/bin/sh\nshasum -a 256 "$@"\n');
+    chmodSync(sha256sum, 0o755);
+    const sudo = join(home, "bin", "sudo");
+    writeFileSync(
+      sudo,
+      `#!/bin/sh
+# install -m 0755 -o root -g root <src> /usr/local/bin/klav-forward, redirected into the fake home
+src="$9"
+mkdir -p "$HOME/bin"
+cp "$src" "$HOME/bin/klav-forward"
+chmod 755 "$HOME/bin/klav-forward"
+`,
+    );
+    chmodSync(sudo, 0o755);
+    return { home, sha };
+  }
+
+  function runInstall(home: string, env: Record<string, string>) {
+    const file = join(home, "install-snippet.sh");
+    writeFileSync(
+      file,
+      `set -Eeuo pipefail
+BAKE_CLEAN="\${BAKE_CLEAN:-0}"
+sentinel_dir="$HOME/.t3-sentinel"
+${installStep}
+`,
+    );
+    const proc = Bun.spawnSync(["bash", file], {
+      env: { ...process.env, HOME: home, PATH: `${join(home, "bin")}:/usr/bin:/bin`, ...env },
+    });
+    return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+  }
+
+  const binary = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "klav-forward 0.1.0-test"; exit 0; fi\nexit 0\n';
+
+  test("downloads, verifies the exact SHA-256, installs and logs klav-forward --version", () => {
+    const { home, sha } = fakeDownloadHome(binary);
+    const r = runInstall(home, {
+      BAKE_CLEAN: "1",
+      KLAV_PROXY_MODE: "1",
+      KLAV_FORWARDER_URL: "https://downloads.klav.dev/klav-forward",
+      KLAV_FORWARDER_SHA256: sha,
+    });
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toContain("SHA-256 verified and installed");
+    expect(r.stderr).toContain("klav-forward version: klav-forward 0.1.0-test");
+    expect(readFileSync(join(home, "bin", "klav-forward"), "utf8")).toBe(binary);
+  });
+
+  test("refuses a SHA-256 mismatch before installation", () => {
+    const { home } = fakeDownloadHome(binary);
+    const r = runInstall(home, {
+      BAKE_CLEAN: "1",
+      KLAV_PROXY_MODE: "1",
+      KLAV_FORWARDER_URL: "https://downloads.klav.dev/klav-forward",
+      KLAV_FORWARDER_SHA256: "0".repeat(64),
+    });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain("SHA-256 mismatch");
+    expect(existsSync(join(home, "bin", "klav-forward"))).toBe(false);
+  });
+
+  test("proxy mode without a forwarder binary or download config fails clearly", () => {
+    const { home } = fakeDownloadHome(binary);
+    const r = runInstall(home, { BAKE_CLEAN: "1", KLAV_PROXY_MODE: "1" });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain("configure klav.forwardBinaryPath or klav.forwarderUrl + klav.forwarderSha256");
   });
 });

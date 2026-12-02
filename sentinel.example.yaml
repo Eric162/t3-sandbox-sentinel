@@ -112,7 +112,8 @@ hub:
 #       - you@example.com
 
 t3:
-  # Recommended: pin an exact T3 version matching your Desktop/Mobile clients, or "latest"
+  # Recommended: pin an exact T3 version matching your Desktop/Mobile clients.
+  # "latest" still works, but sentinel warns at Hub startup because it is less reproducible.
   version: latest
   # Channel: "stable" or "nightly" (must match your T3 Desktop / T3 Mobile channel)
   channel: stable
@@ -217,19 +218,30 @@ boat:
 #   upstreamUrl: http://192.168.1.248:8317
 #   upstreamApiKey: ${LLM_UPSTREAM_API_KEY}
 
-# Optional: Klav (https://klav.dev) zero-knowledge secrets provider (ADR 0036 + ADR 0042).
-# Real API keys stay on `klav-proxy`; each Boat VM gets a scoped ephemeral sandbox over `tag:klav-sandbox` Tailnet
-# that is automatically revoked when the chat is settled or archived.
+# Optional: Klav (https://klav.dev) zero-knowledge secrets provider.
+# Klav Cloud hosted proxy (ADR 0051, recommended): omit `proxyPort`; the issuer grant itself routes
+# sandboxes to `tls://a<issuer-id>.proxy.klav.dev:443`. No Tailscale OAuth file, no klav-tailnet-up and
+# no tailscaled are needed in the VMs. Real API keys still never enter a Boat VM.
 # klav:
 #   mode: proxy
 #   bin: /usr/local/bin/klav
 #   issuerHome: /var/lib/klav-issuer
 #   issuerAgent: sandbox-issuer
-#   forwardBinaryPath: /opt/t3-boat-sentinel/klav-assets/klav-forward
-#   tailnetUpScriptPath: /opt/t3-boat-sentinel/klav-assets/klav-tailnet-up
-#   skillPath: /opt/t3-boat-sentinel/klav-assets/SKILL.md
-#   proxyPort: 8790
 #   defaultTtl: 8h
+#   # Install klav-forward into base-t3 during `bake base`, verified byte-for-byte by SHA-256:
+#   forwarderUrl: https://example.com/klav-forward-linux-x86_64
+#   forwarderSha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+#   # Alternatively install a local Linux x86_64 binary:
+#   # forwardBinaryPath: /opt/t3-boat-sentinel/klav-assets/klav-forward
+#   # Optional defaults for LLM clients inside VMs. Project `klav:` entries override them field by field.
+#   # anthropicProfile: cliproxy   # Claude Code gets http://127.0.0.1:8790/cliproxy + klav-placeholder
+#   # openaiProfile: openai        # env.sh/env.systemd get OPENAI_BASE_URL + OPENAI_API_KEY=klav-placeholder
+#   # Self-hosted klav-proxy only: keep proxyPort set. Omitting it lets the klav CLI use its default/routing.
+#   # proxyPort: 8790
+#   # Legacy self-hosted Tailscale transport (not needed for Klav Cloud):
+#   # tailnetUpScriptPath: /opt/t3-boat-sentinel/klav-assets/klav-tailnet-up
+#   # tailscaleOauthFile: /opt/t3-boat-sentinel/secrets/tailscale-oauth.env
+#   skillPath: /opt/t3-boat-sentinel/klav-assets/SKILL.md
 
 # Wake behavior when T3 connects to a sleeping legacy slot ("manual" | "on-connect")
 wakePolicy: manual
@@ -278,9 +290,12 @@ projects:
     # (lockfiles, stray files). Ignored files (node_modules, build caches) are kept. Resumed VMs are never
     # touched. If the fetch fails or takes over 40s, the chat starts on the snapshot's code.
     # syncToRemoteOnStart: true
-    # Optional Klav proxy profiles granted to this repo's VMs:
+    # Optional Klav proxy profiles granted to this repo's VMs. Effective anthropicProfile/openaiProfile
+    # names are automatically added to `profiles` passed to `klav sandbox start`.
     # klav:
     #   profiles: [northflank]
+    #   anthropicProfile: cliproxy   # overrides klav.anthropicProfile for this repo
+    #   openaiProfile: openai        # overrides klav.openaiProfile for this repo
     #   ttl: 8h
     # Optional git identity for this repo's VMs (overrides the top-level `git:` field by field):
     # git:

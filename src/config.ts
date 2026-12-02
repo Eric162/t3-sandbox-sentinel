@@ -160,11 +160,26 @@ export function parseGitIdentityConfig(raw: unknown, name: string): GitIdentityC
   return { ...(userName ? { userName } : {}), ...(userEmail ? { userEmail } : {}) };
 }
 
+/** Klav proxy profile names are the first URL segment of `http://127.0.0.1:8790/<profile>`. */
+export const KLAV_PROFILE_NAME_RE = /^[a-z0-9-]+$/;
+
+export function validateKlavProfileName(value: unknown, name: string): string {
+  const profile = requireString(value, name);
+  if (!KLAV_PROFILE_NAME_RE.test(profile)) {
+    throw new Error(`Config "${name}" must be a valid Klav profile name (lowercase letters, digits and hyphens only)`);
+  }
+  return profile;
+}
+
 export interface ProjectKlavConfig {
   /** For `klav.mode: "proxy"` (ADR 0036 §4): proxy profiles granted to the sandbox (e.g. ["northflank", "github"]). */
   profiles?: string[];
   /** TTL duration for proxy sandboxes (e.g. "8h"). */
   ttl?: string;
+  /** Proxy mode: profile Anthropic-compatible clients use through the VM's local klav-forward. */
+  anthropicProfile?: string;
+  /** Proxy mode: profile OpenAI-compatible clients use through the VM's local klav-forward. */
+  openaiProfile?: string;
   /** For `klav.mode: "agent"`: Klav project path (e.g. "Work/my-app"). */
   project?: string;
   allow?: string[];
@@ -185,12 +200,24 @@ export interface KlavGlobalConfig {
   issuerHome?: string;
   /** Proxy mode: issuer agent name (optional if only one agent exists in issuerHome). */
   issuerAgent?: string;
-  /** Proxy mode: loopback port of `klav-proxy serve` on the same host (default 8790). */
-  proxyPort: number;
+  /**
+   * Proxy mode: loopback port of a self-hosted `klav-proxy serve` on the same host.
+   * Optional: when omitted, the klav CLI uses its own default and, for an issuer whose
+   * grant names Klav Cloud, routes directly to the hosted proxy (`proxy.klav.dev`).
+   */
+  proxyPort?: number;
   /** Proxy mode: default sandbox TTL (e.g. "8h"). */
   defaultTtl: string;
   /** Proxy mode: path on sentinel host to Linux x86_64 `klav-forward` binary installed into `baseSnapshot` during bake. */
   forwardBinaryPath?: string;
+  /** Proxy mode: HTTPS URL of a Linux x86_64 `klav-forward` binary downloaded during `bake base`. */
+  forwarderUrl?: string;
+  /** Proxy mode: expected lowercase/uppercase SHA-256 hex digest (64 chars) of `forwarderUrl`. */
+  forwarderSha256?: string;
+  /** Proxy mode: default profile Anthropic-compatible clients use when a project does not override it. */
+  anthropicProfile?: string;
+  /** Proxy mode: default profile OpenAI-compatible clients use when a project does not override it. */
+  openaiProfile?: string;
   /** Proxy mode: path on sentinel host to `klav-tailnet-up` script installed to `/usr/local/sbin/klav-tailnet-up` during bake. */
   tailnetUpScriptPath?: string;
   /**
@@ -592,9 +619,20 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         bin: parsed.klav.bin,
         issuerHome: parsed.klav.issuerHome ? resolve(parsed.klav.issuerHome) : undefined,
         issuerAgent: parsed.klav.issuerAgent,
-        proxyPort: Number(parsed.klav.proxyPort ?? 8790),
+        ...(parsed.klav.proxyPort !== undefined && parsed.klav.proxyPort !== null && String(parsed.klav.proxyPort).trim() !== ""
+          ? { proxyPort: parseTcpPort(parsed.klav.proxyPort, "klav.proxyPort") }
+          : {}),
         defaultTtl: parsed.klav.defaultTtl ?? "8h",
         forwardBinaryPath: parsed.klav.forwardBinaryPath ? resolve(parsed.klav.forwardBinaryPath) : undefined,
+        ...(parsed.klav.forwarderUrl !== undefined || parsed.klav.forwarderSha256 !== undefined
+          ? parseForwarderDownload(parsed.klav.forwarderUrl, parsed.klav.forwarderSha256)
+          : {}),
+        ...(parsed.klav.anthropicProfile !== undefined
+          ? { anthropicProfile: validateKlavProfileName(parsed.klav.anthropicProfile, "klav.anthropicProfile") }
+          : {}),
+        ...(parsed.klav.openaiProfile !== undefined
+          ? { openaiProfile: validateKlavProfileName(parsed.klav.openaiProfile, "klav.openaiProfile") }
+          : {}),
         tailnetUpScriptPath: parsed.klav.tailnetUpScriptPath ? resolve(parsed.klav.tailnetUpScriptPath) : undefined,
         tailscaleOauthFile: parsed.klav.tailscaleOauthFile ? resolve(parsed.klav.tailscaleOauthFile) : undefined,
         tailnetName: parsed.klav.tailnetName ? String(parsed.klav.tailnetName).trim() : "-",
@@ -608,7 +646,6 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       klav = {
         mode: "agent",
         bin: parsed.klav.bin,
-        proxyPort: 8790,
         defaultTtl: "8h",
         server: requireString(parsed.klav.server, "klav.server").replace(/\/+$/, ""),
         email: requireString(parsed.klav.email, "klav.email"),
@@ -858,6 +895,18 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     const projectGit = parseGitIdentityConfig(proj.git, `projects.${key}.git`);
     if (projectGit) proj.git = projectGit;
     else delete proj.git;
+    if (proj.klav) {
+      if (proj.klav.profiles !== undefined) {
+        if (!Array.isArray(proj.klav.profiles)) throw new Error(`Project "${key}": klav.profiles must be an array`);
+        proj.klav.profiles = proj.klav.profiles.map((profile, i) => validateKlavProfileName(profile, `projects.${key}.klav.profiles[${i}]`));
+      }
+      if (proj.klav.anthropicProfile !== undefined) {
+        proj.klav.anthropicProfile = validateKlavProfileName(proj.klav.anthropicProfile, `projects.${key}.klav.anthropicProfile`);
+      }
+      if (proj.klav.openaiProfile !== undefined) {
+        proj.klav.openaiProfile = validateKlavProfileName(proj.klav.openaiProfile, `projects.${key}.klav.openaiProfile`);
+      }
+    }
     if (proj.klav && !klav) {
       throw new Error(`Project "${key}" configures \`klav\`, but top-level \`klav\` config is missing`);
     }
@@ -885,6 +934,34 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     slots,
     projects,
   };
+}
+
+function parseTcpPort(val: unknown, name: string): number {
+  const n = typeof val === "number" ? val : typeof val === "string" ? Number(val) : NaN;
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Config "${name}" must be a TCP port from 1 to 65535`);
+  }
+  return n;
+}
+
+function parseForwarderDownload(urlRaw: unknown, shaRaw: unknown): { forwarderUrl: string; forwarderSha256: string } {
+  if (urlRaw === undefined || shaRaw === undefined) {
+    throw new Error(`Config klav.forwarderUrl and klav.forwarderSha256 must be set together`);
+  }
+  const forwarderUrl = requireString(urlRaw, "klav.forwarderUrl");
+  if (!forwarderUrl.startsWith("https://")) {
+    throw new Error(`Config "klav.forwarderUrl" must be an https:// URL`);
+  }
+  try {
+    new URL(forwarderUrl);
+  } catch {
+    throw new Error(`Config "klav.forwarderUrl" is not a valid URL`);
+  }
+  const forwarderSha256 = requireString(shaRaw, "klav.forwarderSha256").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(forwarderSha256)) {
+    throw new Error(`Config "klav.forwarderSha256" must be a 64-character hexadecimal SHA-256 digest`);
+  }
+  return { forwarderUrl, forwarderSha256 };
 }
 
 function validateAutoUpsizeConfig(raw: unknown, name: string): void {
@@ -973,6 +1050,32 @@ function optionalStreamQuality(val: unknown): number | undefined {
     throw new Error(`Config "hub.preview.streamQuality" must be an integer from 1 to 100 (0 uses the T3 default)`);
   }
   return n === 0 ? undefined : n;
+}
+
+export interface ResolvedKlavLlmRouting {
+  anthropicProfile?: string;
+  openaiProfile?: string;
+  /** Proxy profiles for `klav sandbox start`; effective LLM profiles are auto-included. */
+  profiles: string[];
+}
+
+/** Project Klav routing with top-level LLM profile defaults applied. */
+export function resolveKlavLlmRouting(
+  globalKlav: Pick<KlavGlobalConfig, "anthropicProfile" | "openaiProfile"> | undefined,
+  projectKlav: Pick<ProjectKlavConfig, "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
+): ResolvedKlavLlmRouting {
+  const anthropicProfile = projectKlav?.anthropicProfile ?? globalKlav?.anthropicProfile;
+  const openaiProfile = projectKlav?.openaiProfile ?? globalKlav?.openaiProfile;
+  const profiles = [...new Set([
+    ...(projectKlav?.profiles ?? []),
+    ...(anthropicProfile ? [anthropicProfile] : []),
+    ...(openaiProfile ? [openaiProfile] : []),
+  ])];
+  return {
+    ...(anthropicProfile ? { anthropicProfile } : {}),
+    ...(openaiProfile ? { openaiProfile } : {}),
+    profiles,
+  };
 }
 
 function expandLocalHome(p: string): string {

@@ -48,6 +48,55 @@ units="$HOME/.config/systemd/user"
 mkdir -p "$sentinel_dir" "$units" "$userdata_dir/logs"
 chmod 700 "$sentinel_dir"
 
+# --- klav-forward install/verify during golden-base bakes (never Tailscale-dependent) ---
+install_klav_forward_for_bake() {
+  [ "$BAKE_CLEAN" = "1" ] || return 0
+  [ "${KLAV_PROXY_MODE:-0}" = "1" ] || return 0
+
+  local url="${KLAV_FORWARDER_URL:-}" expected="${KLAV_FORWARDER_SHA256:-}"
+  if [ -n "$url" ] || [ -n "$expected" ]; then
+    if [ -z "$url" ] || [ -z "$expected" ]; then
+      echo "[provision] KLAV_FORWARDER_URL and KLAV_FORWARDER_SHA256 must be set together" >&2
+      exit 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+      echo "[provision] curl is required to download klav-forward during bake" >&2
+      exit 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+      echo "[provision] sha256sum is required to verify klav-forward during bake" >&2
+      exit 1
+    fi
+    local tmp="$sentinel_dir/klav-forward.download"
+    rm -f "$tmp"
+    echo "[provision] downloading klav-forward from $url" >&2
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o "$tmp" "$url"
+    local actual
+    actual="$(sha256sum "$tmp" | awk '{print $1}')"
+    if [ "$actual" != "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" ]; then
+      rm -f "$tmp"
+      echo "[provision] klav-forward SHA-256 mismatch: expected $expected, got $actual; refusing to install" >&2
+      exit 1
+    fi
+    chmod 755 "$tmp"
+    sudo -n install -m 0755 -o root -g root "$tmp" /usr/local/bin/klav-forward
+    rm -f "$tmp"
+    echo "[provision] klav-forward SHA-256 verified and installed to /usr/local/bin/klav-forward" >&2
+  fi
+
+  if ! command -v klav-forward >/dev/null 2>&1; then
+    echo "[provision] klav.mode=proxy requires klav-forward in base-t3, but it is not in PATH; configure klav.forwardBinaryPath or klav.forwarderUrl + klav.forwarderSha256" >&2
+    exit 1
+  fi
+  local version_output
+  if ! version_output="$(klav-forward --version 2>&1)"; then
+    echo "[provision] klav-forward exists but klav-forward --version failed; rebuild base-t3 with a current binary" >&2
+    exit 1
+  fi
+  echo "[provision] klav-forward version: $(printf '%s' "$version_output" | head -n 1)" >&2
+}
+install_klav_forward_for_bake
+
 # Pick the service manager. Supervisor mode only when there is no systemd at all: systemctl missing,
 # or the user manager is unreachable AND PID 1 is not systemd. A transient failure on a systemd host
 # (Boat) keeps the systemd path, which then fails loudly as before instead of starting a second T3.

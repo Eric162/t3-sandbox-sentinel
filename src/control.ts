@@ -449,6 +449,8 @@ export class ControlPlane {
           size?: string;
           klavProfiles?: string[];
           klavTtl?: string;
+          klavAnthropicProfile?: string;
+          klavOpenaiProfile?: string;
           git?: { userName?: string; userEmail?: string };
           defaultProvider?: string;
           defaultModel?: string;

@@ -9,8 +9,8 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/types.ts";
-import { resolveGitIdentity, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
-import type { KlavClient } from "./klav.ts";
+import { resolveGitIdentity, resolveKlavLlmRouting, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
+import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
 import {
   buildProvisionBundle,
@@ -60,6 +60,30 @@ export interface SpawnResult {
   launchError: string | null;
 }
 
+export interface ClaudeSettingsInput {
+  llmProxyHost?: string;
+  llmToken?: string | null;
+  klavAnthropicProfile?: string;
+}
+
+/** `~/.claude/settings.json` for a VM: llmProxy when active, otherwise the local klav-forward profile. */
+export function buildClaudeSettingsJson(input: ClaudeSettingsInput): string | null {
+  const env: Record<string, string> = {
+    CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
+    CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1",
+  };
+  if (input.llmProxyHost && input.llmToken) {
+    env.ANTHROPIC_BASE_URL = `https://${input.llmProxyHost}`;
+    env.ANTHROPIC_AUTH_TOKEN = input.llmToken;
+  } else if (input.klavAnthropicProfile) {
+    env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${KLAV_FORWARD_PORT}/${input.klavAnthropicProfile}`;
+    env.ANTHROPIC_AUTH_TOKEN = "klav-placeholder";
+  } else {
+    return null;
+  }
+  return JSON.stringify({ env, skipDangerousModePermissionPrompt: true }, null, 2);
+}
+
 export class LifecycleManager {
   /** Single-flight per-slot locks for state transitions. */
   private locks = new Map<string, Promise<unknown>>();
@@ -70,6 +94,7 @@ export class LifecycleManager {
   private inFlightSpawns = new Set<string>();
   private reaperTimer: ReturnType<typeof setInterval> | null = null;
   private warnedNoSessionInject = false;
+  private warnedKlavAnthropicPrecedence = false;
   /** How long a fresh chat VM may spend moving its checkout to the remote before booting anyway. */
   repoSyncTimeoutMs = 40_000;
   private bakeTimer: ReturnType<typeof setInterval> | null = null;
@@ -850,6 +875,13 @@ export class LifecycleManager {
       ];
       if (useFastProjectBake) bakeEnv.push(`BAKE_FAST=1`);
       if (isBase && this.config.t3.preinstallBrowser === true) bakeEnv.push(`T3_PREINSTALL_BROWSER=1`);
+      if (isBase && this.config.klav?.mode === "proxy") {
+        bakeEnv.push(`KLAV_PROXY_MODE=1`);
+        if (this.config.klav.forwarderUrl && this.config.klav.forwarderSha256) {
+          bakeEnv.push(`KLAV_FORWARDER_URL=${shellQuote(this.config.klav.forwarderUrl)}`);
+          bakeEnv.push(`KLAV_FORWARDER_SHA256=${shellQuote(this.config.klav.forwarderSha256)}`);
+        }
+      }
       // Project bakes also report the project's refs and default branch (see provision-base.sh)
       if (project) bakeEnv.push(`BAKE_PROJECT_WORKDIR=${shellQuote(project.workdir)}`);
       // Base bakes install the runtimes; project bakes (built from base-t3) only verify them. Either way the
@@ -1182,22 +1214,19 @@ export class LifecycleManager {
       null,
       2,
     );
-    const claudeSettings =
-      this.config.llmProxy && llmToken
-        ? JSON.stringify(
-            {
-              env: {
-                CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
-                CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1",
-                ANTHROPIC_BASE_URL: `https://${this.config.llmProxy.host}`,
-                ANTHROPIC_AUTH_TOKEN: llmToken,
-              },
-              skipDangerousModePermissionPrompt: true,
-            },
-            null,
-            2,
-          )
-        : null;
+    const klavRouting =
+      this.config.klav?.mode === "proxy" && project?.klav ? resolveKlavLlmRouting(this.config.klav, project.klav) : null;
+    const llmProxyActive = !!(this.config.llmProxy && llmToken);
+    if (llmProxyActive && klavRouting?.anthropicProfile && !this.warnedKlavAnthropicPrecedence) {
+      this.warnedKlavAnthropicPrecedence = true;
+      console.warn(
+        "[klav] llmProxy takes precedence over klav.anthropicProfile for Anthropic routing; remove llmProxy to route Claude through klav-forward",
+      );
+    }
+    const claudeSettings = buildClaudeSettingsJson({
+      ...(llmProxyActive ? { llmProxyHost: this.config.llmProxy!.host, llmToken } : {}),
+      ...(!llmProxyActive && klavRouting?.anthropicProfile ? { klavAnthropicProfile: klavRouting.anthropicProfile } : {}),
+    });
     const mcpServersManifest =
       this.config.mcpProxy && mcpToken && Object.keys(this.config.mcpProxy.servers).length > 0
         ? JSON.stringify(buildVmMcpServersManifest(this.config.mcpProxy, mcpToken), null, 2)

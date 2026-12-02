@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxProvider } from "./providers/types.ts";
-import type { KlavGlobalConfig, ProjectKlavConfig } from "./config.ts";
+import { resolveKlavLlmRouting, type KlavGlobalConfig, type ProjectKlavConfig } from "./config.ts";
 
 export type KlavSandboxTransport = Pick<SandboxProvider, "upload" | "execOk">;
 
@@ -20,6 +20,72 @@ export interface KlavClient {
     remoteHome?: string,
   ): Promise<KlavProvisionResult>;
   revokeForSandbox(handle: string): Promise<void>;
+}
+
+export function redactKlavSecrets(text: string): string {
+  return text.replace(/ksb1_[A-Za-z0-9._~-]+/g, "ksb1_[redacted]");
+}
+
+export interface KlavJsonError {
+  error?: string;
+  message: string;
+  next?: string;
+}
+
+/** Parses the structured error line printed by `klav ... --json` (stdout), if one is there. */
+export function parseKlavJsonError(stdout: string): KlavJsonError | null {
+  for (const line of stdout.trim().split(/\r?\n/).reverse()) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
+    try {
+      const obj = JSON.parse(trimmed) as { error?: unknown; message?: unknown; next?: unknown };
+      if (typeof obj.message !== "string" || !obj.message.trim()) continue;
+      return {
+        ...(typeof obj.error === "string" && obj.error.trim() ? { error: obj.error.trim() } : {}),
+        message: redactKlavSecrets(obj.message.trim()),
+        ...(typeof obj.next === "string" && obj.next.trim() ? { next: redactKlavSecrets(obj.next.trim()) } : {}),
+      };
+    } catch {
+      // Not the JSON error line; keep looking.
+    }
+  }
+  return null;
+}
+
+export class KlavCommandError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number,
+    readonly klavError?: string,
+    readonly next?: string,
+  ) {
+    super(message);
+    this.name = "KlavCommandError";
+  }
+}
+
+/** Formats a failed klav CLI call from its structured JSON error when present, never leaking a sandbox package. */
+export function formatKlavCommandFailure(command: string, exitCode: number, stdout: string, stderr: string): KlavCommandError {
+  const structured = parseKlavJsonError(stdout);
+  let detail: string;
+  let klavError: string | undefined;
+  let next: string | undefined;
+  if (structured) {
+    klavError = structured.error;
+    next = structured.next;
+    detail = `${structured.error ? `[${structured.error}] ` : ""}${structured.message}`;
+    if (structured.next) detail += `\nNext: ${structured.next}`;
+    if (
+      structured.error === "klav_proxy_unreachable" &&
+      /hosted|klav cloud|proxy\.klav\.dev|channel|grant/i.test(`${structured.message} ${structured.next ?? ""}`)
+    ) {
+      detail +=
+        "\nHint: if the Klav Cloud hosted proxy was reset, re-link/approve the issuer agent and install a current klav-forward in base-t3 before retrying.";
+    }
+  } else {
+    detail = redactKlavSecrets((stderr.trim() || stdout.trim()).slice(0, 500));
+  }
+  return new KlavCommandError(redactKlavSecrets(`klav ${command} failed (exit ${exitCode}): ${detail}`), exitCode, klavError, next);
 }
 
 /**
@@ -84,8 +150,7 @@ export class KlavCliProvider implements KlavClient {
         proc.exited,
       ]);
       if (code !== 0) {
-        const detail = (stderr.trim() || stdout.trim()).slice(0, 500);
-        throw new Error(`klav ${args[0] ?? ""} failed (exit ${code}): ${detail}`);
+        throw formatKlavCommandFailure(args.slice(0, 2).join(" ") || args[0] || "cli", code, stdout, stderr);
       }
       return { stdout, stderr };
     } finally {
@@ -107,7 +172,8 @@ export class KlavCliProvider implements KlavClient {
 
   async revokeForSandbox(handle: string): Promise<void> {
     if (this.cfg.mode === "proxy") {
-      const args = ["sandbox", "stop", handle, "--proxy-port", String(this.cfg.proxyPort), "--json"];
+      const args = ["sandbox", "stop", handle, "--json"];
+      if (this.cfg.proxyPort !== undefined) args.push("--proxy-port", String(this.cfg.proxyPort));
       if (this.cfg.issuerAgent) args.push("--agent", this.cfg.issuerAgent);
       try {
         await this.runKlav(args, { klavHome: this.cfg.issuerHome });
@@ -206,9 +272,12 @@ export class KlavCliProvider implements KlavClient {
     projectKlav: ProjectKlavConfig,
     remoteHome: string,
   ): Promise<KlavProvisionResult> {
-    const profiles = projectKlav.profiles ?? [];
+    const routing = resolveKlavLlmRouting(this.cfg, projectKlav);
+    const profiles = routing.profiles;
     if (profiles.length === 0) {
-      throw new Error("Klav proxy mode requires at least one profile in `project.klav.profiles`");
+      throw new Error(
+        "Klav proxy mode requires at least one profile in `project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`",
+      );
     }
     const ttl = projectKlav.ttl ?? this.cfg.defaultTtl;
     const tempDir = mkdtempSync(join(tmpdir(), "t3-sentinel-klav-pkg-"));
@@ -225,10 +294,9 @@ export class KlavCliProvider implements KlavClient {
         ttl,
         "--package-file",
         pkgPath,
-        "--proxy-port",
-        String(this.cfg.proxyPort),
         "--json",
       ];
+      if (this.cfg.proxyPort !== undefined) args.push("--proxy-port", String(this.cfg.proxyPort));
       if (this.cfg.issuerAgent) args.push("--agent", this.cfg.issuerAgent);
       for (const p of profiles) {
         args.push("--profile", p);
@@ -238,7 +306,7 @@ export class KlavCliProvider implements KlavClient {
       const parsed = JSON.parse(res.stdout.trim()) as { sandbox_id?: string; setup?: string[] };
       klavSandboxId = parsed.sandbox_id ?? null;
       if (!klavSandboxId) {
-        throw new Error(`klav sandbox start returned no sandbox_id: ${res.stdout.slice(0, 300)}`);
+        throw new Error(`klav sandbox start returned no sandbox_id: ${redactKlavSecrets(res.stdout.slice(0, 300))}`);
       }
 
       const shortId = klavSandboxId.replace(/[^a-z0-9]/gi, "").slice(0, 8).toLowerCase() || "sandbox";
@@ -276,6 +344,11 @@ export class KlavCliProvider implements KlavClient {
           `unset KLAV_SANDBOX`,
           `mkdir -p ${remoteHome}/.klav-forward`,
           `klav-forward env > ${remoteHome}/.klav-forward/env.sh`,
+          ...(routing.openaiProfile
+            ? [
+                `printf '%s\\n' "export OPENAI_BASE_URL='http://127.0.0.1:${KLAV_FORWARD_PORT}/${routing.openaiProfile}'" "export OPENAI_API_KEY='klav-placeholder'" >> ${remoteHome}/.klav-forward/env.sh`,
+              ]
+            : []),
           `chmod 600 ${remoteHome}/.klav-forward/env.sh`,
           `sed -E "s/^export //; s/'//g" ${remoteHome}/.klav-forward/env.sh > ${remoteHome}/.klav-forward/env.systemd`,
           `chmod 600 ${remoteHome}/.klav-forward/env.systemd`,
