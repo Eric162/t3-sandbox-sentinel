@@ -22,6 +22,132 @@ export interface KlavClient {
   revokeForSandbox(handle: string): Promise<void>;
 }
 
+export type KlavT3McpServerEntry =
+  | { command: string; args?: string[]; env?: Record<string, string> }
+  | { url: string; headers?: Record<string, string> };
+
+const T3_MCP_SERVER_NAME = /^[a-z][a-z0-9_-]{0,47}$/;
+const KLAV_SAFE_ENDPOINT = /^\/[A-Za-z0-9/._~-]*$/;
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function klavLoopbackMcpUrl(profile: string, rawUrl: string): string | null {
+  if (!T3_MCP_SERVER_NAME.test(profile)) return null;
+  const variable = `$KLAV_FORWARD_${profile.toUpperCase().replaceAll("-", "_")}_URL`;
+  const concretePrefix = `http://127.0.0.1:${KLAV_FORWARD_PORT}/${profile}`;
+  let endpoint: string | null = null;
+  if (rawUrl.startsWith(variable)) {
+    endpoint = rawUrl.slice(variable.length);
+  } else if (rawUrl.startsWith(concretePrefix)) {
+    endpoint = rawUrl.slice(concretePrefix.length);
+  }
+  if (!endpoint || !KLAV_SAFE_ENDPOINT.test(endpoint)) return null;
+  return `${concretePrefix}${endpoint}`;
+}
+
+export function klavT3McpServersFromSetup(setupLines: readonly string[]): Record<string, KlavT3McpServerEntry> {
+  const servers: Record<string, KlavT3McpServerEntry> = {
+    "klav-sandbox": { command: "klav-forward", args: ["mcp"] },
+  };
+  for (const line of setupLines) {
+    const match =
+      line.match(/claude mcp add --transport http --scope user ([a-z][a-z0-9-]*) "([^"]+)"/) ??
+      line.match(/codex mcp add ([a-z][a-z0-9-]*) --url "([^"]+)"/);
+    if (!match) continue;
+    const [, profile, rawUrl] = match;
+    const url = klavLoopbackMcpUrl(profile!, rawUrl!);
+    if (!url) continue;
+    servers[profile!] = { url, headers: { Authorization: "Bearer klav-placeholder" } };
+  }
+  return servers;
+}
+
+export function buildKlavT3McpMergeCommand(input: {
+  settingsPath: string;
+  statePath: string;
+  servers: Record<string, KlavT3McpServerEntry>;
+}): string {
+  const nodeScript = `
+const fs = require("fs");
+const path = require("path");
+const settingsPath = process.argv[1];
+const statePath = process.argv[2];
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const keyPattern = /^[a-z][a-z0-9_-]{0,47}$/;
+const rawServers = JSON.parse(process.env.KLAV_T3_MCP_SERVERS || "{}");
+const servers = Object.fromEntries(
+  Object.entries(isObject(rawServers) ? rawServers : {}).filter(([key, value]) => keyPattern.test(key) && isObject(value)),
+);
+const serverKeys = Object.keys(servers);
+function writeAtomic(file, value) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, "." + path.basename(file) + ".tmp-" + process.pid + "-" + Math.random().toString(16).slice(2));
+  let fd;
+  try {
+    fd = fs.openSync(tmp, "w", 0o600);
+    fs.writeFileSync(fd, JSON.stringify(value, null, 2) + "\\n");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+let current = {};
+if (fs.existsSync(settingsPath)) {
+  const raw = fs.readFileSync(settingsPath, "utf8");
+  if (raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!isObject(parsed)) throw new Error("top-level value is not an object");
+      current = parsed;
+    } catch {
+      const backup = settingsPath + ".invalid-" + Date.now() + "-" + process.pid;
+      try {
+        fs.copyFileSync(settingsPath, backup, fs.constants.COPYFILE_EXCL);
+        fs.chmodSync(backup, 0o600);
+      } catch {
+        try { fs.unlinkSync(backup); } catch {}
+        throw new Error("existing T3 settings.json is not valid JSON and could not be backed up");
+      }
+      console.warn("[klav] existing T3 settings.json was not valid JSON; backed it up before merging Klav MCP servers");
+    }
+  }
+}
+let previousKeys = [];
+try {
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  if (isObject(state) && Array.isArray(state.keys)) {
+    previousKeys = state.keys.filter((key) => typeof key === "string" && keyPattern.test(key));
+  }
+} catch {}
+const mergedServers = { ...(isObject(current.mcpServers) ? current.mcpServers : {}) };
+const looksKlavManaged = (server) => {
+  if (!isObject(server)) return false;
+  const transport = isObject(server.transport) ? server.transport : server;
+  if (transport.command === "klav-forward") return true;
+  return typeof transport.url === "string" && transport.url.startsWith("http://127.0.0.1:${KLAV_FORWARD_PORT}/");
+};
+for (const key of previousKeys) {
+  if (!serverKeys.includes(key) && looksKlavManaged(mergedServers[key])) delete mergedServers[key];
+}
+for (const [key, server] of Object.entries(servers)) {
+  mergedServers[key] = server;
+}
+writeAtomic(settingsPath, { ...current, mcpServers: mergedServers });
+writeAtomic(statePath, { version: 1, keys: serverKeys });
+`;
+  return `KLAV_T3_MCP_SERVERS=${shellQuote(JSON.stringify(input.servers))} node -e ${shellQuote(nodeScript)} ${shellQuote(input.settingsPath)} ${shellQuote(input.statePath)}`;
+}
+
 export function redactKlavSecrets(text: string): string {
   return text.replace(/ksb1_[A-Za-z0-9._~-]+/g, "ksb1_[redacted]");
 }
@@ -330,6 +456,11 @@ export class KlavCliProvider implements KlavClient {
         "klav-forward up --daemon",
         'eval "$(klav-forward env)"',
       ];
+      const t3McpMerge = buildKlavT3McpMergeCommand({
+        settingsPath: `${remoteHome}/.t3/userdata/settings.json`,
+        statePath: `${remoteHome}/.klav-forward/t3-mcp-servers.json`,
+        servers: klavT3McpServersFromSetup(setupLines),
+      });
       await boat.execOk(
         sandboxId,
         [
@@ -343,6 +474,7 @@ export class KlavCliProvider implements KlavClient {
           ...setupLines,
           `unset KLAV_SANDBOX`,
           `mkdir -p ${remoteHome}/.klav-forward`,
+          t3McpMerge,
           `klav-forward env > ${remoteHome}/.klav-forward/env.sh`,
           ...(routing.openaiProfile
             ? [

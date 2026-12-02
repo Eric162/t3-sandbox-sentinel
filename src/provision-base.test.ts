@@ -276,3 +276,66 @@ ${installStep}
     expect(r.stderr).toContain("configure klav.forwardBinaryPath or klav.forwarderUrl + klav.forwarderSha256");
   });
 });
+
+describe("provision-base.sh t3 settings merge", () => {
+  const settingsMergeStep = SCRIPT.slice(
+    SCRIPT.indexOf("# Merge optional T3 settings template"),
+    SCRIPT.indexOf("# Register zero-trust Sentinel MCP proxy servers"),
+  );
+
+  test("merges mcpServers and providerInstances by key instead of replacing either object", () => {
+    const home = fakeHome();
+    const userdataDir = join(home, ".t3", "userdata");
+    const sentinelDir = join(home, ".t3-sentinel");
+    mkdirSync(userdataDir, { recursive: true });
+    mkdirSync(sentinelDir, { recursive: true });
+    writeFileSync(
+      join(userdataDir, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          existing: { driver: "codex", enabled: true },
+          shared: { driver: "opencode", enabled: true },
+        },
+        mcpServers: {
+          "user-server": { command: "user-mcp" },
+          shared: { command: "old-shared-mcp" },
+        },
+        userSetting: true,
+      }),
+    );
+    writeFileSync(
+      join(sentinelDir, "t3-settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          added: { driver: "acpRegistry", enabled: true },
+          shared: { driver: "opencode", enabled: false },
+        },
+        mcpServers: {
+          "template-server": { url: "https://mcp.example.com/mcp" },
+          shared: { command: "new-shared-mcp" },
+        },
+        defaultRuntimeMode: "full-access",
+      }),
+    );
+
+    const r = run(home, settingsMergeStep);
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+
+    const merged = JSON.parse(readFileSync(join(userdataDir, "settings.json"), "utf8"));
+    expect(merged.providerInstances).toEqual({
+      existing: { driver: "codex", enabled: true },
+      shared: { driver: "opencode", enabled: false },
+      added: { driver: "acpRegistry", enabled: true },
+    });
+    expect(merged.mcpServers).toEqual({
+      "user-server": { command: "user-mcp" },
+      shared: { command: "new-shared-mcp" },
+      "template-server": { url: "https://mcp.example.com/mcp" },
+    });
+    expect(merged.userSetting).toBe(true);
+    expect(merged.defaultRuntimeMode).toBe("full-access");
+    expect(merged.linkedEnvironmentsEnabled).toBe(true);
+    expect(existsSync(join(sentinelDir, "t3-settings.json"))).toBe(false);
+  });
+});

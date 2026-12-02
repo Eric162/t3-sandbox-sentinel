@@ -902,6 +902,7 @@ node -e '
     ...cur,
     ...extra,
     providerInstances: { ...(cur.providerInstances || {}), ...(extra.providerInstances || {}) },
+    mcpServers: { ...(cur.mcpServers || {}), ...(extra.mcpServers || {}) },
     linkedEnvironmentsEnabled: true,
   };
   fs.writeFileSync(target, JSON.stringify(merged, null, 2), { mode: 0o600 });

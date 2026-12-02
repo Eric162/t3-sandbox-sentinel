@@ -1,10 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { loadConfig, resolveKlavLlmRouting } from "./config.ts";
-import { formatKlavCommandFailure, KlavCliProvider, redactKlavSecrets, type KlavSandboxTransport } from "./klav.ts";
+import {
+  buildKlavT3McpMergeCommand,
+  formatKlavCommandFailure,
+  KlavCliProvider,
+  klavT3McpServersFromSetup,
+  redactKlavSecrets,
+  type KlavSandboxTransport,
+  type KlavT3McpServerEntry,
+} from "./klav.ts";
 import { buildClaudeSettingsJson } from "./lifecycle.ts";
 import { buildAutoProjectConfig } from "./state.ts";
 import { hubT3VersionWarning } from "./index.ts";
@@ -160,6 +168,174 @@ describe("Claude and OpenAI profile wiring", () => {
   });
 });
 
+const KLAV_BASE_SETUP = [
+  "klav-forward down --if-other-package",
+  "klav-forward up --daemon",
+  'eval "$(klav-forward env)"',
+];
+const MAPLE_CLAUDE_SETUP =
+  'if command -v claude >/dev/null 2>&1; then claude mcp remove --scope user maple >/dev/null 2>&1 || true; claude mcp add --transport http --scope user maple "$KLAV_FORWARD_MAPLE_URL/mcp" --header "Authorization: Bearer klav-placeholder"; fi';
+const MAPLE_CODEX_SETUP = 'if command -v codex >/dev/null 2>&1; then codex mcp add maple --url "$KLAV_FORWARD_MAPLE_URL/mcp"; fi';
+const SANDBOX_CLAUDE_SETUP =
+  'if command -v claude >/dev/null 2>&1; then claude mcp remove --scope user klav-sandbox >/dev/null 2>&1 || true; claude mcp add --scope user klav-sandbox -- klav-forward mcp; fi';
+const SANDBOX_CODEX_SETUP = 'if command -v codex >/dev/null 2>&1; then codex mcp add klav-sandbox -- klav-forward mcp; fi';
+const KLAV_SANDBOX_ENTRY = { command: "klav-forward", args: ["mcp"] };
+const MAPLE_T3_ENTRY = {
+  url: "http://127.0.0.1:8790/maple/mcp",
+  headers: { Authorization: "Bearer klav-placeholder" },
+};
+
+describe("Klav T3 MCP server entries", () => {
+  test("builds klav-sandbox and loopback MCP profile entries from klav sandbox start setup lines", () => {
+    const linearClaudeSetup =
+      'if command -v claude >/dev/null 2>&1; then claude mcp remove --scope user linear-dev >/dev/null 2>&1 || true; claude mcp add --transport http --scope user linear-dev "$KLAV_FORWARD_LINEAR_DEV_URL/mcp" --header "Authorization: Bearer klav-placeholder"; fi';
+    const servers = klavT3McpServersFromSetup([
+      ...KLAV_BASE_SETUP,
+      MAPLE_CLAUDE_SETUP,
+      MAPLE_CODEX_SETUP,
+      linearClaudeSetup,
+      SANDBOX_CLAUDE_SETUP,
+      SANDBOX_CODEX_SETUP,
+    ]);
+    expect(servers).toEqual({
+      "klav-sandbox": KLAV_SANDBOX_ENTRY,
+      maple: MAPLE_T3_ENTRY,
+      "linear-dev": {
+        url: "http://127.0.0.1:8790/linear-dev/mcp",
+        headers: { Authorization: "Bearer klav-placeholder" },
+      },
+    });
+    expect(Object.values(servers).some((entry) => "command" in entry && entry.command === "klav")).toBe(false);
+  });
+
+  test("ignores non-loopback and unsafe MCP setup lines", () => {
+    const servers = klavT3McpServersFromSetup([
+      'if command -v codex >/dev/null 2>&1; then codex mcp add remote --url "https://mcp.example.com/mcp"; fi',
+      'if command -v claude >/dev/null 2>&1; then claude mcp add --transport http --scope user wrong "$KLAV_FORWARD_MAPLE_URL/mcp" --header "Authorization: Bearer klav-placeholder"; fi',
+      'if command -v claude >/dev/null 2>&1; then claude mcp add --transport http --scope user maple "$KLAV_FORWARD_MAPLE_URL/mcp;rm -rf /" --header "Authorization: Bearer klav-placeholder"; fi',
+    ]);
+    expect(servers).toEqual({ "klav-sandbox": KLAV_SANDBOX_ENTRY });
+  });
+});
+
+function klavT3Paths(home: string) {
+  return {
+    settingsPath: join(home, ".t3", "userdata", "settings.json"),
+    statePath: join(home, ".klav-forward", "t3-mcp-servers.json"),
+  };
+}
+
+function runKlavT3Merge(home: string, servers: Record<string, KlavT3McpServerEntry>) {
+  const { settingsPath, statePath } = klavT3Paths(home);
+  const command = buildKlavT3McpMergeCommand({ settingsPath, statePath, servers });
+  const proc = Bun.spawnSync(["bash", "-c", command], { env: { ...process.env } });
+  return {
+    settingsPath,
+    statePath,
+    exitCode: proc.exitCode,
+    stdout: proc.stdout.toString(),
+    stderr: proc.stderr.toString(),
+  };
+}
+
+describe("Klav T3 settings merge", () => {
+  test("atomically merges Klav entries by key, preserves user entries, and does not print secrets", () => {
+    const home = tempDir("t3-klav-t3-mcp-");
+    try {
+      const { settingsPath } = klavT3Paths(home);
+      const settingsDir = dirname(settingsPath);
+      mkdirSync(settingsDir, { recursive: true });
+      const userSecret = "sk-user-mcp-secret";
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          mcpServers: {
+            "user-server": { url: "https://mcp.example.com/mcp", headers: { Authorization: `Bearer ${userSecret}` } },
+            maple: { url: "http://127.0.0.1:8790/maple/old", headers: { Authorization: "Bearer klav-placeholder" } },
+          },
+          otherSetting: { token: userSecret },
+        }),
+      );
+
+      const result = runKlavT3Merge(home, { "klav-sandbox": KLAV_SANDBOX_ENTRY, maple: MAPLE_T3_ENTRY });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).not.toContain(userSecret);
+
+      const settings = JSON.parse(readFileSync(result.settingsPath, "utf8"));
+      expect(settings.mcpServers["user-server"]).toEqual({
+        url: "https://mcp.example.com/mcp",
+        headers: { Authorization: `Bearer ${userSecret}` },
+      });
+      expect(settings.mcpServers.maple).toEqual(MAPLE_T3_ENTRY);
+      expect(settings.mcpServers["klav-sandbox"]).toEqual(KLAV_SANDBOX_ENTRY);
+      expect(settings.otherSetting).toEqual({ token: userSecret });
+      expect(statSync(result.settingsPath).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(result.statePath, "utf8"))).toEqual({ version: 1, keys: ["klav-sandbox", "maple"] });
+      expect(readdirSync(settingsDir).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("replaces and removes prior Klav-managed keys on reprovision while preserving user keys", () => {
+    const home = tempDir("t3-klav-t3-mcp-");
+    try {
+      const first = runKlavT3Merge(home, {
+        "klav-sandbox": KLAV_SANDBOX_ENTRY,
+        maple: MAPLE_T3_ENTRY,
+        linear: { url: "http://127.0.0.1:8790/linear/mcp", headers: { Authorization: "Bearer klav-placeholder" } },
+        docs: { url: "http://127.0.0.1:8790/docs/mcp", headers: { Authorization: "Bearer klav-placeholder" } },
+      });
+      expect(first.exitCode).toBe(0);
+      const firstSettings = JSON.parse(readFileSync(first.settingsPath, "utf8"));
+      firstSettings.mcpServers["user-server"] = { command: "user-mcp" };
+      firstSettings.mcpServers.linear = { url: "https://user-linear.example.com/mcp" };
+      writeFileSync(first.settingsPath, JSON.stringify(firstSettings));
+
+      const updatedMaple = { url: "http://127.0.0.1:8790/maple/v2/mcp", headers: { Authorization: "Bearer klav-placeholder" } };
+      const second = runKlavT3Merge(home, { "klav-sandbox": KLAV_SANDBOX_ENTRY, maple: updatedMaple });
+      expect(second.exitCode).toBe(0);
+      const settings = JSON.parse(readFileSync(second.settingsPath, "utf8"));
+      expect(settings.mcpServers.maple).toEqual(updatedMaple);
+      expect(settings.mcpServers.docs).toBeUndefined();
+      expect(settings.mcpServers.linear).toEqual({ url: "https://user-linear.example.com/mcp" });
+      expect(settings.mcpServers["user-server"]).toEqual({ command: "user-mcp" });
+      expect(JSON.parse(readFileSync(second.statePath, "utf8"))).toEqual({ version: 1, keys: ["klav-sandbox", "maple"] });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("backs up invalid settings JSON without printing its secrets and writes a valid merged file", () => {
+    const home = tempDir("t3-klav-t3-mcp-");
+    try {
+      const { settingsPath } = klavT3Paths(home);
+      const settingsDir = dirname(settingsPath);
+      mkdirSync(settingsDir, { recursive: true });
+      const secret = "sk-invalid-settings-secret";
+      writeFileSync(settingsPath, `{ broken json ${secret}`);
+
+      const result = runKlavT3Merge(home, { "klav-sandbox": KLAV_SANDBOX_ENTRY, maple: MAPLE_T3_ENTRY });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("not valid JSON");
+      expect(result.stderr).not.toContain(secret);
+
+      const settings = JSON.parse(readFileSync(result.settingsPath, "utf8"));
+      expect(settings.mcpServers.maple).toEqual(MAPLE_T3_ENTRY);
+      expect(settings.mcpServers["klav-sandbox"]).toEqual(KLAV_SANDBOX_ENTRY);
+      const backups = readdirSync(settingsDir).filter((name) => name.startsWith("settings.json.invalid-"));
+      expect(backups).toHaveLength(1);
+      expect(readFileSync(join(settingsDir, backups[0]!), "utf8")).toContain(secret);
+      expect(statSync(join(settingsDir, backups[0]!)).mode & 0o777).toBe(0o600);
+      expect(statSync(result.settingsPath).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
 class RecordingTransport {
   uploads: Array<{ local: string; remote: string; content: string }> = [];
   scripts: string[] = [];
@@ -171,10 +347,16 @@ class RecordingTransport {
   }
 }
 
-function writeFakeKlav(dir: string, failureJson?: string): { bin: string; argsFile: string } {
+function writeFakeKlav(
+  dir: string,
+  failureJson?: string,
+  startedOutput: Record<string, unknown> = { sandbox_id: "sb-test", setup: KLAV_BASE_SETUP },
+): { bin: string; argsFile: string } {
   const bin = join(dir, "klav");
   const argsFile = join(dir, "args");
-  const failure = failureJson ? `printf '%s\\n' '${failureJson.replace(/'/g, `'\''`)}'\nexit 1` : "printf '%s\\n' '{\"sandbox_id\":\"sb-test\",\"setup\":[\"klav-forward down --if-other-package\",\"klav-forward up --daemon\",\"eval \\\"$(klav-forward env)\\\"\"]}'";
+  const failure = failureJson
+    ? `printf '%s\\n' '${failureJson.replace(/'/g, `'\''`)}'\nexit 1`
+    : `printf '%s' '${Buffer.from(JSON.stringify(startedOutput), "utf8").toString("base64")}' | base64 -d\nprintf '\\n'`;
   writeFileSync(
     bin,
     `#!/bin/sh
@@ -225,6 +407,30 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
       expect(script).toContain("export OPENAI_BASE_URL='http://127.0.0.1:8790/openai'");
       expect(script).toContain("export OPENAI_API_KEY='klav-placeholder'");
       expect(script).not.toContain("klav-tailnet-up");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stages klav-sandbox and loopback MCP profiles for T3 settings without ever writing klav mcp", async () => {
+    const dir = tempDir("t3-klav-cli-");
+    try {
+      const { bin } = writeFakeKlav(dir, undefined, {
+        sandbox_id: "sb-test",
+        setup: [...KLAV_BASE_SETUP, MAPLE_CLAUDE_SETUP, MAPLE_CODEX_SETUP, SANDBOX_CLAUDE_SETUP, SANDBOX_CODEX_SETUP],
+      });
+      const provider = new KlavCliProvider({ ...globalKlav, bin });
+      const boat = new RecordingTransport() as RecordingTransport & KlavSandboxTransport;
+      await provider.provisionForSandbox(boat, "vm1", { profiles: ["maple"] });
+
+      const script = boat.scripts.join("\n");
+      expect(script).toContain("KLAV_T3_MCP_SERVERS=");
+      expect(script).toContain(".t3/userdata/settings.json");
+      expect(script).toContain('"klav-sandbox":{"command":"klav-forward","args":["mcp"]}');
+      expect(script).toContain('"maple":{"url":"http://127.0.0.1:8790/maple/mcp","headers":{"Authorization":"Bearer klav-placeholder"}}');
+      expect(script).not.toContain('"command":"klav"');
+      expect(script).not.toContain("klav mcp");
+      expect(script).not.toContain("ksb1_FAKE_PACKAGE_MATERIAL");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
