@@ -75,3 +75,12 @@ describe("hub fallback providers", () => {
     expect(p.models.every((m) => "capabilities" in m)).toBe(true);
   });
 });
+
+describe("Claude settings through the VM transport", () => {
+  test("llmProxyUrl overrides the public https URL", async () => {
+    const { buildClaudeSettingsJson } = await import("./lifecycle.ts");
+    const env = (json: string | null) => JSON.parse(json!).env as Record<string, string>;
+    expect(env(buildClaudeSettingsJson({ llmProxyHost: "llm.t3e.test", llmProxyUrl: "http://llm.t3e.test:18787", llmToken: "t" })).ANTHROPIC_BASE_URL).toBe("http://llm.t3e.test:18787");
+    expect(env(buildClaudeSettingsJson({ llmProxyHost: "llm.t3e.test", llmToken: "t" })).ANTHROPIC_BASE_URL).toBe("https://llm.t3e.test");
+  });
+});
